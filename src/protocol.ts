@@ -25,6 +25,8 @@ export interface SwitchResult {
   ok: boolean
   /** The account switched to (on success) or asked for. */
   account: string
+  /** False when the switch did not carry context over: no handoffs, no new sessions. Missing means true. */
+  inherited?: boolean
   /** Set when ccacc itself failed: nothing was opened. */
   error?: string
   opened: number
@@ -82,9 +84,9 @@ declare module 'orca' {
     'ccacc.list': { output: ListAnswer }
     /**
      * Starts the switch; the outcome arrives as `ccacc.switch.finished`. Without `force` it refuses
-     * while Claude agents are working, and lists them.
+     * while Claude agents are working, and lists them. `inherit: false` skips the handoff.
      */
-    'ccacc.switch': { input: { name: string; force?: boolean }; output: SwitchAnswer }
+    'ccacc.switch': { input: { name: string; force?: boolean; /** Hand each session over (default true). */ inherit?: boolean }; output: SwitchAnswer }
     /** Claude agents in local workspaces that are mid-turn now. */
     'ccacc.working': { output: WorkingList }
     /** Shows an agent: focuses its terminal pane, or opens its workspace for a chat. */

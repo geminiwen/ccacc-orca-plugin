@@ -247,6 +247,28 @@ test('a failed 查看 is shown under the list', async () => {
   assert.ok(panel.find({ text: '没能打开它：gone' }))
 })
 
+test('继承上下文 starts checked; unchecked, the switch asks for no handoff and says so when done', async () => {
+  const switches: unknown[] = []
+  panel = await mount(panelModule, {
+    host: host(LIST, {
+      'ccacc.switch': (input: unknown) => {
+        switches.push(input)
+        return { started: true }
+      }
+    })
+  })
+  const box = { type: 'Checkbox', label: '继承上下文' } as const
+  assert.equal(panel.find(box)?.props.checked, true)
+  await panel.toggle(box)
+  assert.equal(panel.find(box)?.props.checked, false)
+  await panel.press(switchButton)
+  assert.deepEqual(switches, [{ name: 'home', inherit: false }])
+  await panel.post('ccacc.switch.finished', { ...DONE, inherited: false, opened: 0, failures: [], leftOpen: [] })
+  assert.ok(callouts(panel).includes('已切换到 home'))
+  assert.ok(panel.find({ text: /没有继承上下文/ }))
+  assert.equal(panel.find({ text: /打开了/ }), null)
+})
+
 test('confirm: with agents working, the first press only asks; 仍然切换 switches', async () => {
   const switches: unknown[] = []
   panel = await mount(panelModule, {
@@ -259,7 +281,7 @@ test('confirm: with agents working, the first press only asks; 仍然切换 swit
     })
   })
   await panel.press(switchButton)
-  assert.deepEqual(switches, [{ name: 'home' }])
+  assert.deepEqual(switches, [{ name: 'home', inherit: true }])
   assert.ok(callouts(panel).includes('有 1 个 Claude 正在工作'))
   assert.ok(keyValues(panel).some((kv) => kv['任务'] === 'Fix login'))
   assert.ok(panel.find({ text: /再按一次「仍然切换」/ }))
@@ -271,7 +293,7 @@ test('confirm: with agents working, the first press only asks; 仍然切换 swit
   assert.ok(!callouts(panel).includes('没有开始切换'))
 
   await panel.press({ role: 'button', text: '仍然切换' })
-  assert.deepEqual(switches, [{ name: 'home' }, { name: 'home', force: true }])
+  assert.deepEqual(switches, [{ name: 'home', inherit: true }, { name: 'home', inherit: true, force: true }])
   assert.equal(panel.find(switchButton)?.disabled, true)
 })
 
@@ -286,7 +308,7 @@ test('confirm: with no agent working, one press switches', async () => {
     })
   })
   await panel.press(switchButton)
-  assert.deepEqual(switches, [{ name: 'home' }])
+  assert.deepEqual(switches, [{ name: 'home', inherit: true }])
   assert.equal(panel.find(switchButton)?.disabled, true)
   assert.ok(!callouts(panel).some((t) => /Claude 正在工作/.test(t)))
 })
@@ -368,7 +390,7 @@ test('confirm: choosing another account drops the pending confirmation; force on
   assert.ok(panel.find(switchButton))
   await panel.press(switchButton)
   await panel.press({ role: 'button', text: '仍然切换' })
-  assert.deepEqual(switches, [{ name: 'home' }, { name: 'other' }, { name: 'home' }, { name: 'home', force: true }])
+  assert.deepEqual(switches, [{ name: 'home', inherit: true }, { name: 'other', inherit: true }, { name: 'home', inherit: true }, { name: 'home', inherit: true, force: true }])
 })
 
 test('confirm: refreshing the list drops the pending confirmation', async () => {
@@ -379,7 +401,7 @@ test('confirm: refreshing the list drops the pending confirmation', async () => 
   await panel.press({ label: '刷新账号列表' })
   assert.equal(panel.find({ role: 'button', text: '仍然切换' }), null)
   await panel.press(switchButton)
-  assert.deepEqual(switches, [{ name: 'home' }, { name: 'home' }])
+  assert.deepEqual(switches, [{ name: 'home', inherit: true }, { name: 'home', inherit: true }])
 })
 
 test('workspaces that could not be checked are named, and need the second press', async () => {
@@ -398,5 +420,5 @@ test('workspaces that could not be checked are named, and need the second press'
   assert.ok(callouts(panel).includes('没法确认有没有 Claude 正在工作'))
   assert.ok(panel.find({ text: '读不到这些工作区的 agent 列表：wt-two' }))
   await panel.press({ role: 'button', text: '仍然切换' })
-  assert.deepEqual(switches, [{ name: 'home' }, { name: 'home', force: true }])
+  assert.deepEqual(switches, [{ name: 'home', inherit: true }, { name: 'home', inherit: true, force: true }])
 })

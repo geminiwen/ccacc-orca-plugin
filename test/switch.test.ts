@@ -156,6 +156,27 @@ test('snapshot, then handoff files, then ccacc, then launches, then closing the 
   assert.ok(!existsSync(join(env.handoffDir, `${MISSING}.md`)))
 })
 
+test('without inheriting, only ccacc use runs: no snapshot, no handoff, no launch, no pane closed', async () => {
+  const { env, events, launches, deps } = harness()
+  const result = await performSwitch(deps, 'home', { inherit: false })
+  assert.equal(result.ok, true)
+  assert.equal(result.inherited, false)
+  assert.equal(result.opened, 0)
+  assert.deepEqual(events, ['ccacc list', 'orca account list', 'ccacc use home --close-claude [handoffs: 0]'])
+  assert.deepEqual(launches, [])
+  assert.deepEqual(result.failures, [])
+  assert.deepEqual(result.leftOpen, [])
+  assert.ok(!existsSync(env.handoffDir))
+})
+
+test('without inheriting, an unknown login is no reason to refuse: nothing is written to scrub', async () => {
+  const { env, events, deps } = harness()
+  writeFileSync(env.claudeJson, JSON.stringify({}))
+  const result = await performSwitch(deps, 'home', { inherit: false })
+  assert.equal(result.ok, true)
+  assert.ok(events.includes('ccacc use home --close-claude [handoffs: 0]'))
+})
+
 test('handoff files are private and carry none of the old identifiers', async () => {
   const { env, deps } = harness()
   await performSwitch(deps, 'home')

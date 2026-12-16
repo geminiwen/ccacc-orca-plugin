@@ -4,6 +4,7 @@ import {
   Box,
   Button,
   Callout,
+  Checkbox,
   EmptyState,
   IconButton,
   KeyValue,
@@ -36,6 +37,8 @@ const working = atom<WorkingList>({ agents: [], unchecked: [] })
  */
 const confirmedFor = atom<string | null>(null)
 const focusError = atom<string | null>(null)
+/** Whether the switch hands each open Claude session over to a new one (the handoff files). */
+const inherit = atom(true)
 
 export function optionLabel(account: Account): string {
   return `${account.active ? '● ' : ''}${account.name} · ${account.plan ?? '未知套餐'}${account.active ? ' (当前)' : ''}`
@@ -169,7 +172,7 @@ async function confirmSwitch(): Promise<void> {
   set(busy, true)
   set(step, '准备切换')
   try {
-    const answer = await plugin.request('ccacc.switch', force ? { name, force: true } : { name })
+    const answer = await plugin.request('ccacc.switch', { name, inherit: read(inherit), ...(force ? { force: true } : {}) })
     if (answer.started) {
       set(confirmedFor, null)
     } else if (answer.working && hasWorking(answer.working)) {
@@ -286,6 +289,13 @@ function ResultView({ value }: { value: SwitchResult }) {
       </Callout>
     )
   }
+  if (value.inherited === false) {
+    return (
+      <Callout tone="success" title={`已切换到 ${value.account}`}>
+        <Text size="sm">没有继承上下文：没有整理交接文件，也没有打开新会话。原来的 Claude 进程都已关闭。</Text>
+      </Callout>
+    )
+  }
   return (
     <Callout tone="success" title={`已切换到 ${value.account}`}>
       <Stack gap="sm">
@@ -378,10 +388,14 @@ export default function Panel() {
             onChange={select}
           />
         </Box>
+        <IconButton icon="refresh" label="刷新账号列表" variant="ghost" onPress={refresh} />
+        {/* Kept whole: the account picker gives up the width instead. */}
+        <Box shrink={false}>
+          <Checkbox label="继承上下文" checked={read(inherit)} disabled={isBusy} onChange={(checked) => set(inherit, checked)} />
+        </Box>
         <Button variant="solid" tone="accent" disabled={switchDisabled} onPress={confirmSwitch}>
           {asking ? '仍然切换' : '确认切换'}
         </Button>
-        <IconButton icon="refresh" label="刷新账号列表" variant="ghost" onPress={refresh} />
       </Row>
       {hasWorking(workingNow) && !isBusy ? <WorkingView list={workingNow} asking={asking} error={read(focusError)} /> : null}
       {chosen ? <Details account={chosen} /> : null}

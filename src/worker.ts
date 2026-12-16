@@ -183,7 +183,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('ccacc.switch', async ({ name, force }): Promise<SwitchAnswer> => {
+  orca.panels.handle('ccacc.switch', async ({ name, force, inherit }): Promise<SwitchAnswer> => {
     if (typeof name !== 'string' || !name) return { started: false, reason: '没有选账号' }
     if (running) return { started: false, reason: '已经有一次切换在进行' }
     // Checked now, not from what the panel last showed: a switch would interrupt these agents, so
@@ -226,11 +226,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         },
         log: (message) => orca.log(message)
       },
-      name
+      name,
+      { inherit: inherit !== false }
     ).catch(
       (error: unknown): SwitchResult => ({
         ok: false,
         account: name,
+        inherited: inherit !== false,
         error: `切换中途出错：${(error as Error).message}`,
         opened: 0,
         failures: [],

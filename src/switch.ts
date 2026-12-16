@@ -489,13 +489,18 @@ export function lockHeldMessage(holder: { pids: number[]; account: string }): st
 }
 
 /** Runs one switch while holding the cross-process lock; refuses when another switch holds it. */
-export async function performSwitch(deps: SwitchDeps, target: string): Promise<SwitchResult> {
+/**
+ * Switches to `target`. With `inherit` (the default) every open Claude session is handed over to a
+ * new one under the new account; without it the switch only runs `ccacc use`: no handoff files, no
+ * new sessions, and old panes and chats are left as they are.
+ */
+export async function performSwitch(deps: SwitchDeps, target: string, options: { inherit?: boolean } = {}): Promise<SwitchResult> {
   const taken = await acquireLock(deps.lockPath, target)
   if (!taken.ok) {
     return { ok: false, account: target, error: lockHeldMessage(taken.holder), opened: 0, failures: [], leftOpen: [], finishedAt: Date.now() }
   }
   try {
-    return await switchLocked(deps, target, (pid) => taken.lock.addPid(pid))
+    return await switchLocked(deps, target, options.inherit !== false, (pid) => taken.lock.addPid(pid))
   } finally {
     await taken.lock.release()
   }
@@ -504,12 +509,18 @@ export async function performSwitch(deps: SwitchDeps, target: string): Promise<S
 /** Snapshots taken before the kill: the first, plus up to this many re-checks for new sessions. */
 export const MAX_RESNAPSHOTS = 3
 
-async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: number) => Promise<void>): Promise<SwitchResult> {
+async function switchLocked(
+  deps: SwitchDeps,
+  target: string,
+  inherit: boolean,
+  holdFor: (pid: number) => Promise<void>
+): Promise<SwitchResult> {
   const failures: SessionNote[] = []
   const leftOpen: SessionNote[] = []
   const done = (fields: Partial<SwitchResult>): SwitchResult => ({
     ok: false,
     account: target,
+    inherited: inherit,
     opened: 0,
     failures,
     leftOpen,
@@ -530,6 +541,29 @@ async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: num
   }
   if (listed.active === target) {
     return done({ error: `${target} 已经是当前账号` })
+  }
+  // The switch itself. Never aborted midway: it kills Claude and moves files.
+  const use = async (): Promise<string | null> => {
+    deps.progress(`切换到 ${target}（会关闭本机所有 Claude 进程）`)
+    const answer = await deps.run(deps.ccaccPath, ['use', target, '--close-claude'], {
+      // Never stopped: ccacc runs to its own end, however long, and the lock is held until then.
+      timeoutMs: null,
+      // A worker restart leaves ccacc running: its pid keeps the lock held until it ends.
+      onSpawn: (pid) => void holdFor(pid).catch(() => {})
+    })
+    return answer.failure || answer.code !== 0 ? `ccacc use 失败：${failureText(answer)}` : null
+  }
+  if (!inherit) {
+    // Nothing is carried over, so there is no handoff to scrub and no session to snapshot.
+    try {
+      await checkOrcaClaudeAccount(deps)
+    } catch (error) {
+      return done({ error: (error as Error).message })
+    }
+    const failed = await use()
+    if (failed) return done({ error: failed })
+    deps.log(`switched to ${target} without carrying context over`)
+    return done({ ok: true })
   }
   const backup =
     listed.active && /^[^/\\]+$/.test(listed.active) && listed.active !== '.' && listed.active !== '..'
@@ -663,17 +697,9 @@ async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: num
     )
   }
 
-  // 3. The switch itself. Never aborted midway: it kills Claude and moves files.
-  deps.progress(`切换到 ${target}（会关闭本机所有 Claude 进程）`)
-  const use = await deps.run(deps.ccaccPath, ['use', target, '--close-claude'], {
-    // Never stopped: ccacc runs to its own end, however long, and the lock is held until then.
-    timeoutMs: null,
-    // A worker restart leaves ccacc running: its pid keeps the lock held until it ends.
-    onSpawn: (pid) => void holdFor(pid).catch(() => {})
-  })
-  if (use.failure || use.code !== 0) {
-    return done({ error: `ccacc use 失败：${failureText(use)}` })
-  }
+  // 3. The switch itself.
+  const failed = await use()
+  if (failed) return done({ error: failed })
   deps.log(`switched to ${target}; ${ready.length} handoff(s) to open`)
 
   // 4. A new session per handoff, on the surface the old one used.
@@ -744,6 +770,7 @@ async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: num
 /** One line for the notification. */
 export function summarize(result: SwitchResult): string {
   if (!result.ok) return result.error ?? '切换失败'
+  if (result.inherited === false) return `已切换到 ${result.account}，没有继承上下文`
   const parts = [`已切换到 ${result.account}`, `打开了 ${result.opened} 个新会话`]
   if (result.failures.length > 0) parts.push(`${result.failures.length} 个没接上`)
   if (result.leftOpen.length > 0) parts.push(`${result.leftOpen.length} 个旧标签页待手动关闭`)
