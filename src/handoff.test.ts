@@ -1,6 +1,8 @@
 import { assert, test } from 'orca/testing'
 import {
   buildHandoff,
+  makeRedactor,
+  truncate,
   byteLength,
   OMITTED_NOTE,
   PLACEHOLDER_ACCOUNT,
@@ -196,4 +198,55 @@ test('a newest message larger than the cap keeps its end', () => {
   assert.equal(omitted, true)
   assert.ok(markdown.includes('END'))
   assert.ok(!markdown.includes('START'))
+})
+
+test('names, org names and other spellings of the ids are scrubbed', () => {
+  const redact = makeRedactor({
+    sessionId: SESSION,
+    emails: [EMAIL],
+    accountIds: [ACCOUNT],
+    orgIds: [ORG],
+    names: ['Pat Example', 'patex', '张三'],
+    orgNames: ['Example Widgets Org']
+  })
+  const out = redact(
+    [
+      `Signed in as Pat Example (PATEX) at Example Widgets Org.`,
+      `张三你好`,
+      `mailto:${encodeURIComponent(EMAIL)} or ${EMAIL.replace('@', '%40').toUpperCase()}`,
+      `ids ${ACCOUNT.replace(/-/g, '')} ${ORG.replace(/-/g, '').toUpperCase()} ${SESSION.replace(/-/g, '')}`,
+      // A name is a whole word: these stay.
+      'patexample patex_tool Math.patexx'
+    ].join('\n')
+  )
+  assert.equal(
+    out,
+    [
+      'Signed in as [old-account-name] ([old-account-name]) at [old-org-name].',
+      '[old-account-name]你好',
+      'mailto:[old-account-email] or [old-account-email]',
+      'ids [old-account-id] [old-org-id] [old-session-id]',
+      'patexample patex_tool Math.patexx'
+    ].join('\n')
+  )
+})
+
+test('names in the transcript\'s own records are scrubbed', () => {
+  const lines = [
+    JSON.stringify({ type: 'session-owner', oauthAccount: { displayName: 'Quinn Sample', organizationName: 'Sample Org' } }),
+    JSON.stringify(meta({ type: 'user', message: { role: 'user', content: 'Hi, Quinn Sample from Sample Org here.' } }))
+  ]
+  const { markdown } = buildHandoff(lines.join('\n'), { sessionId: SESSION, emails: [EMAIL], accountIds: [], orgIds: [] })
+  assert.ok(markdown.includes('Hi, [old-account-name] from [old-org-name] here.'))
+})
+
+test('the tool-result cap includes the cut note', () => {
+  for (const size of [2049, 2100, 5000, 100000]) {
+    const out = truncate('a'.repeat(size), 2048)
+    assert.ok(byteLength(out) <= 2048, `${size} → ${byteLength(out)} bytes`)
+    assert.match(out, /more bytes cut\)$/)
+  }
+  const multi = truncate('字'.repeat(2000), 2048)
+  assert.ok(byteLength(multi) <= 2048)
+  assert.equal(truncate('short', 2048), 'short')
 })

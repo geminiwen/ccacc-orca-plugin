@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panelModule from './panel'
-import type { ListAnswer, SwitchResult } from './protocol.ts'
+import type { ListAnswer, SwitchResult, SwitchState } from './protocol.ts'
 
 const LIST: ListAnswer = {
   ok: true,
@@ -21,6 +21,8 @@ const DONE: SwitchResult = {
   finishedAt: 1
 }
 
+const IDLE: SwitchState = { running: false, account: null, startedAt: null, step: null, result: null }
+
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
 
@@ -28,7 +30,7 @@ function host(list: ListAnswer | (() => ListAnswer), extra: Record<string, unkno
   return mockHost({
     requests: {
       'ccacc.list': typeof list === 'function' ? list : () => list,
-      'ccacc.lastResult': () => null,
+      'ccacc.state': () => IDLE,
       'ccacc.switch': () => ({ started: true }),
       ...extra
     }
@@ -79,9 +81,33 @@ test('busy while switching, then shows the result', async () => {
   assert.equal(panel.find(switchButton)?.disabled, false)
 })
 
-test('the worker saying busy (a switch already running) disables the button', async () => {
-  panel = await mount(panelModule, { host: host({ ...LIST, busy: true }) })
+test('a panel opened during a running switch shows it as busy', async () => {
+  panel = await mount(panelModule, {
+    host: host(
+      { ...LIST, busy: true },
+      { 'ccacc.state': () => ({ running: true, account: 'home', startedAt: 1, step: '切换到 home', result: null }) }
+    )
+  })
   assert.equal(panel.find(switchButton)?.disabled, true)
+  assert.ok(panel.find({ label: '切换到 home' }))
+})
+
+test('the panel is not left busy when the worker died mid-switch', async () => {
+  let state: SwitchState = { running: true, account: 'home', startedAt: 1, step: '切换到 home', result: null }
+  panel = await mount(panelModule, { host: host(() => ({ ...LIST, busy: state.running }), { 'ccacc.state': () => state }) })
+  assert.equal(panel.find(switchButton)?.disabled, true)
+  // The worker restarted: it now reports the switch as interrupted. Refresh stays pressable while
+  // busy, so the panel recovers without being reopened.
+  state = {
+    running: false,
+    account: 'home',
+    startedAt: 1,
+    step: null,
+    result: { ...DONE, ok: false, error: '上一次切换没有正常结束', opened: 0, failures: [], leftOpen: [], finishedAt: 2 }
+  }
+  await panel.press({ label: '刷新账号列表' })
+  assert.equal(panel.find(switchButton)?.disabled, false)
+  assert.ok(panel.find({ text: /上一次切换没有正常结束/ }))
 })
 
 test('a refused start is shown and the button comes back', async () => {

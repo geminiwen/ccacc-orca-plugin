@@ -35,14 +35,23 @@ export interface SwitchResult {
 
 export type SwitchAnswer = { started: true } | { started: false; reason: string }
 
+/** Whether a switch is running now, and the last one's outcome. */
+export interface SwitchState {
+  running: boolean
+  account: string | null
+  startedAt: number | null
+  step: string | null
+  result: SwitchResult | null
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Accounts from `ccacc list --json`. */
     'ccacc.list': { output: ListAnswer }
     /** Starts the switch; the outcome arrives as `ccacc.switch.finished`. */
     'ccacc.switch': { input: { name: string }; output: SwitchAnswer }
-    /** The last finished switch, for a panel opened after it ended. */
-    'ccacc.lastResult': { output: SwitchResult | null }
+    /** Whether a switch runs now and the last one's outcome, for a panel opened (or reopened) later. */
+    'ccacc.state': { output: SwitchState }
   }
   interface PluginPanelEvents {
     /** What the running switch is doing now. */

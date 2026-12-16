@@ -144,16 +144,15 @@ export async function findTranscripts(claudeDir: string, sessionId: string): Pro
 }
 
 /**
- * The `entrypoint` Claude Code stamped on the transcript. Orca starts its native chats with
- * CLAUDE_CODE_ENTRYPOINT=orca (orca src/shared/agent-launch/startup/claude-chat-entrypoint.ts);
- * a terminal pane runs the plain CLI (`cli`).
+ * The most recent `entrypoint` Claude Code stamped on the transcript. Orca starts its native chats
+ * with CLAUDE_CODE_ENTRYPOINT=orca (orca src/shared/agent-launch/startup/claude-chat-entrypoint.ts);
+ * a terminal pane runs the plain CLI (`cli`). The last one wins: a session resumed on another
+ * surface records the new entrypoint from then on.
  */
 export function transcriptEntrypoint(text: string): string | null {
-  for (const line of text.split('\n', 400)) {
-    const match = /"entrypoint"\s*:\s*"([^"]+)"/.exec(line)
-    if (match) return match[1]!
-  }
-  return null
+  let last: string | null = null
+  for (const match of text.matchAll(/"entrypoint"\s*:\s*"([^"]+)"/g)) last = match[1]!
+  return last
 }
 
 export function classify(terminalId: string | null, entrypoint: string | null): Surface {
@@ -161,23 +160,55 @@ export function classify(terminalId: string | null, entrypoint: string | null): 
   return entrypoint === 'orca' ? 'chat' : 'sleeping-pane'
 }
 
-/** Orca's Claude sessions on this machine, with their transcripts. Sessions that cannot be handed over land in `skipped`. */
+/** Orca caps `agents.list` at this many rows; a full answer may have left some out. */
+export const AGENTS_LIST_CAP = 50
+
+/** Thrown when the switch must not go ahead; the message says why. */
+export class RefusedError extends Error {}
+
+/**
+ * Orca's Claude sessions on this machine, with their transcripts. Refuses (throws RefusedError)
+ * whenever the list may be incomplete, because a session it cannot see would be killed without a
+ * handoff: a truncated workspace list, a failed or full `agents.list`, or a Claude row without a
+ * session id. Sessions whose transcript is missing land in `skipped` and are reported.
+ */
 export async function snapshotSessions(
   deps: Pick<SwitchDeps, 'host' | 'claudeDir'>
 ): Promise<{ sessions: SnapshotSession[]; skipped: SessionNote[] }> {
-  const listed = (await deps.host.call('workspace.list', {})) as { workspaces: WorkspaceRow[] }
-  const sessions: SnapshotSession[] = []
-  const skipped: SessionNote[] = []
-  const seen = new Set<string>()
+  const listed = (await deps.host.call('workspace.list', {})) as { workspaces: WorkspaceRow[]; truncated?: boolean }
+  if (listed.truncated) {
+    throw new RefusedError('Orca 的工作区列表被截断了，没法确认所有 Claude 会话都能接上，所以没有切换')
+  }
+  const problems: string[] = []
+  const rowsByWorkspace: { workspace: WorkspaceRow; agents: AgentRow[] }[] = []
   for (const workspace of listed.workspaces) {
     // ccacc acts on this Mac only; sessions on SSH or paired hosts are not touched.
     if (workspace.hostId !== null && workspace.hostId !== 'local') continue
     let agents: AgentRow[]
     try {
       agents = ((await deps.host.call('agents.list', { workspaceId: workspace.id })) as { agents: AgentRow[] }).agents
-    } catch {
+    } catch (error) {
+      problems.push(`${workspace.name}：读不到它的 agent 列表（${(error as Error).message}）`)
       continue
     }
+    if (agents.length >= AGENTS_LIST_CAP) {
+      problems.push(`${workspace.name}：agent 数量达到 Orca 的上限 ${AGENTS_LIST_CAP}，可能有会话没列出来`)
+    }
+    for (const agent of agents) {
+      if (agent.agent === 'claude' && !agent.sessionId) {
+        problems.push(`${workspace.name}：Claude 会话「${agent.title?.trim() || 'Claude'}」还没有会话 ID`)
+      }
+    }
+    rowsByWorkspace.push({ workspace, agents })
+  }
+  if (problems.length > 0) {
+    throw new RefusedError(`有 Claude 会话没法交接，切换会直接关掉它们，所以没有切换：\n${problems.join('\n')}`)
+  }
+
+  const sessions: SnapshotSession[] = []
+  const skipped: SessionNote[] = []
+  const seen = new Set<string>()
+  for (const { workspace, agents } of rowsByWorkspace) {
     // Live panes first, so a session shown twice keeps its running pane.
     const ordered = [...agents].sort((a, b) => Number(Boolean(b.terminalId)) - Number(Boolean(a.terminalId)))
     for (const agent of ordered) {
@@ -223,18 +254,63 @@ export async function snapshotSessions(
 // ---------------------------------------------------------------------------------------------
 // Identity and handoff files
 
-/** The active login's ids from `.claude.json` `oauthAccount`. Missing or unreadable: none. */
-export async function readOauthAccount(claudeJsonPath: string): Promise<{ email?: string; accountId?: string; orgId?: string }> {
+/** What a login's `oauthAccount` says about who it is. */
+export interface LoginIdentity {
+  emails: string[]
+  accountIds: string[]
+  orgIds: string[]
+  names: string[]
+  orgNames: string[]
+}
+
+function emptyIdentity(): LoginIdentity {
+  return { emails: [], accountIds: [], orgIds: [], names: [], orgNames: [] }
+}
+
+/** `oauthAccount` of a Claude config file (`.claude.json`, or ccacc's backup of it). Missing or unreadable: none. */
+export async function readOauthAccount(path: string): Promise<LoginIdentity> {
+  const identity = emptyIdentity()
   try {
-    const value = JSON.parse(await readFile(claudeJsonPath, 'utf8')) as { oauthAccount?: Record<string, unknown> }
+    const value = JSON.parse(await readFile(path, 'utf8')) as { oauthAccount?: Record<string, unknown> }
     const oauth = value.oauthAccount ?? {}
-    return {
-      ...(typeof oauth.emailAddress === 'string' ? { email: oauth.emailAddress } : {}),
-      ...(typeof oauth.accountUuid === 'string' ? { accountId: oauth.accountUuid } : {}),
-      ...(typeof oauth.organizationUuid === 'string' ? { orgId: oauth.organizationUuid } : {})
+    const take = (key: string, into: string[]): void => {
+      const v = oauth[key]
+      if (typeof v === 'string' && v.trim()) into.push(v.trim())
     }
+    take('emailAddress', identity.emails)
+    take('accountUuid', identity.accountIds)
+    take('organizationUuid', identity.orgIds)
+    take('displayName', identity.names)
+    take('fullName', identity.names)
+    take('organizationName', identity.orgNames)
   } catch {
-    return {}
+    // no file or not JSON
+  }
+  return identity
+}
+
+/** Everything known about the logged-in account: the live login, ccacc's backup of it, and ccacc's list. */
+export async function oldIdentity(
+  claudeJsonPath: string,
+  backupPath: string | null,
+  listedEmail: string | null
+): Promise<LoginIdentity> {
+  const merged = emptyIdentity()
+  for (const part of [await readOauthAccount(claudeJsonPath), backupPath ? await readOauthAccount(backupPath) : emptyIdentity()]) {
+    merged.emails.push(...part.emails)
+    merged.accountIds.push(...part.accountIds)
+    merged.orgIds.push(...part.orgIds)
+    merged.names.push(...part.names)
+    merged.orgNames.push(...part.orgNames)
+  }
+  if (listedEmail) merged.emails.push(listedEmail)
+  const unique = (values: string[]) => [...new Set(values)]
+  return {
+    emails: unique(merged.emails),
+    accountIds: unique(merged.accountIds),
+    orgIds: unique(merged.orgIds),
+    names: unique(merged.names),
+    orgNames: unique(merged.orgNames)
   }
 }
 
@@ -258,8 +334,45 @@ async function writePrivate(dir: string, path: string, text: string): Promise<vo
 
 interface CliAnswer {
   ok?: boolean
-  result?: { outcome?: { kind?: string; handle?: string } }
+  result?: {
+    outcome?: { kind?: string; handle?: string }
+    prompt?: { outcome?: string }
+    accounts?: unknown[]
+    activeAccountId?: string | null
+    activeAccountIdsByRuntime?: { host?: string | null }
+  }
   error?: { code?: string; message?: string }
+}
+
+/**
+ * Prompt outcomes that mean the new session got the handoff prompt: a chat journaled it, or a
+ * terminal had it handed over (orca src/shared/agent-launch/contracts/agent-launch-intent.ts:98,
+ * src/main/agent-launch/agent-launch-prompt-delivery.ts:96-108).
+ */
+const DELIVERED_PROMPT = new Set(['journaled', 'handed-to-terminal'])
+
+/**
+ * Refuses unless Orca starts Claude under the system default login (~/.claude), the one ccacc
+ * swaps. With an Orca-managed Claude account selected, new sessions would run under that account
+ * instead, and the switch would not do what the person expects. The host's active account is
+ * `activeAccountIdsByRuntime.host ?? activeAccountId`, null meaning System default (orca
+ * src/cli/accounts/account-list-format.ts:41, src/main/claude/structured/launch/claude-launch-account.ts:34-46).
+ */
+export async function checkOrcaClaudeAccount(deps: SwitchDeps): Promise<void> {
+  const answer = await runOrca(deps, ['account', 'list', '--agent', 'claude'])
+  if (!answer.ok) {
+    throw new RefusedError(`查不到 Orca 给 Claude 用的是哪个账号（${answer.reason}），所以没有切换`)
+  }
+  const result = answer.answer.result
+  if (!result || !('activeAccountId' in result)) {
+    throw new RefusedError('查不到 Orca 给 Claude 用的是哪个账号（orca account list 的输出看不懂），所以没有切换')
+  }
+  const host = result.activeAccountIdsByRuntime?.host ?? result.activeAccountId ?? null
+  if (host !== null) {
+    throw new RefusedError(
+      'Orca 现在用它自己管理的 Claude 账号启动会话，而不是这台 Mac 的默认登录（~/.claude）。ccacc 只切换默认登录，新会话不会用上切换后的账号。请先在 Orca 设置 → AI Provider Accounts 里把 Claude 改回 System default，再切换。'
+    )
+  }
 }
 
 function parseCli(stdout: string): CliAnswer | null {
@@ -308,12 +421,24 @@ export async function performSwitch(deps: SwitchDeps, target: string): Promise<S
   if (listed.active === target) {
     return done({ error: `${target} 已经是当前账号` })
   }
-  const oauth = await readOauthAccount(deps.claudeJsonPath)
   const activeEmail = listed.accounts.find((account) => account.name === listed.active)?.email ?? null
-  const identityBase = {
-    emails: [oauth.email, activeEmail].filter((v): v is string => Boolean(v)),
-    accountIds: oauth.accountId ? [oauth.accountId] : [],
-    orgIds: oauth.orgId ? [oauth.orgId] : []
+  const backup =
+    listed.active && /^[^/\\]+$/.test(listed.active) && listed.active !== '.' && listed.active !== '..'
+      ? join(deps.claudeDir, 'accounts', `${listed.active}.json`)
+      : null
+  const identityBase = await oldIdentity(deps.claudeJsonPath, backup, activeEmail)
+  // Never write a handoff without knowing what to scrub from it.
+  if (identityBase.emails.length === 0 && identityBase.accountIds.length === 0) {
+    return done({
+      error: '读不到当前登录账号的邮箱或账号 ID（~/.claude.json 和 ccacc 的备份里都没有），没法保证交接文件不带旧账号信息，所以没有切换'
+    })
+  }
+
+  // Orca must start Claude under the login ccacc swaps.
+  try {
+    await checkOrcaClaudeAccount(deps)
+  } catch (error) {
+    return done({ error: (error as Error).message })
   }
 
   // 1. Snapshot, before the kill: Orca stops listing the sessions once their processes end.
@@ -322,7 +447,8 @@ export async function performSwitch(deps: SwitchDeps, target: string): Promise<S
   try {
     snapshot = await snapshotSessions(deps)
   } catch (error) {
-    return done({ error: `读取 Orca 里的会话失败：${(error as Error).message}` })
+    if (error instanceof RefusedError) return done({ error: error.message })
+    return done({ error: `读取 Orca 里的会话失败，所以没有切换：${(error as Error).message}` })
   }
   failures.push(...snapshot.skipped)
 
@@ -372,6 +498,15 @@ export async function performSwitch(deps: SwitchDeps, target: string): Promise<S
       failures.push({ title: session.title, workspace: session.workspaceName, reason: `新会话没有打开：${answer.reason}` })
       continue
     }
+    const promptOutcome = answer.answer.result?.prompt?.outcome
+    if (!promptOutcome || !DELIVERED_PROMPT.has(promptOutcome)) {
+      failures.push({
+        title: session.title,
+        workspace: session.workspaceName,
+        reason: `新会话打开了，但交接提示没有送到（${promptOutcome ?? '没有结果'}），请在新会话里手动发：${handoffPrompt(path)}`
+      })
+      continue
+    }
     opened++
     launched.push(session)
     const kind = answer.answer.result?.outcome?.kind
@@ -389,9 +524,12 @@ export async function performSwitch(deps: SwitchDeps, target: string): Promise<S
     } else if (session.surface === 'chat') {
       leftOpen.push({ ...note, reason: '旧的聊天标签页' })
     } else if (session.surface === 'sleeping-pane') {
-      leftOpen.push({ ...note, reason: '旧的休眠终端' })
+      leftOpen.push({
+        ...note,
+        reason: '旧的休眠终端：会话记录已随旧账号移走，唤醒后接不上原来的对话，请直接关闭'
+      })
     } else {
-      leftOpen.push({ ...note, reason: '旧终端（新会话没打开，所以保留）' })
+      leftOpen.push({ ...note, reason: '旧终端（新会话没接上，所以保留）' })
     }
   }
 

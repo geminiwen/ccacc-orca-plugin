@@ -15,6 +15,16 @@ selected.
 
 Pressing **确认切换** runs these steps in order:
 
+0. **Checks that refuse the switch before anything is closed.** The switch does not start when:
+   - the logged-in account cannot be identified: no email and no account id in
+     `~/.claude.json` `oauthAccount`, in ccacc's backup `~/.claude/accounts/<active>.json`, or in
+     `ccacc list --json`. Without them the handoff files could not be cleaned;
+   - Orca starts Claude under an Orca-managed account instead of the system default login
+     (`orca account list --agent claude --json` names an active account), or that cannot be read.
+     ccacc only swaps the system default login, so new sessions would not use the new account;
+   - Orca's session list may be incomplete: the workspace list is truncated, `agents.list` fails for
+     a local workspace or returns Orca's 50-row cap, or a Claude session has no session id yet. Such
+     sessions would be closed by the switch without a handoff. The error names the workspace.
 1. **Snapshot.** The plugin lists every local workspace (`workspace.list`) and its agents
    (`agents.list`), and keeps the Claude sessions that have a session id. Each one is a running
    terminal pane, a sleeping terminal pane or an Orca chat tab (see "How sessions are classified").
@@ -29,11 +39,17 @@ Pressing **确认切换** runs these steps in order:
 4. **New sessions.** For every handoff it starts a new Claude session in the same workspace, on
    the same kind of surface (a terminal for terminal panes, a chat for chat tabs), whose first
    prompt is: `Read /tmp/ccacc-handoff/<sessionId>.md — it is the previous context of the work in
-   this worktree — then continue from where it left off.`
-5. **Cleanup.** Old running terminal panes whose new session opened are closed. Sleeping panes and
-   old chat tabs are left alone (touching them would wake them) and listed in the result for you to
-   close.
-6. **Result.** A notification and the panel show the account switched to, how many new sessions
+   this worktree — then continue from where it left off.` A session counts as handed over only when
+   Orca reports the prompt as delivered (`journaled` for a chat, `handed-to-terminal` for a
+   terminal); otherwise it is listed as a failure with the prompt to send by hand, and its old pane
+   stays open.
+5. **Cleanup.** Old running terminal panes whose new session got its prompt are closed. Sleeping
+   panes and old chat tabs are left alone (touching them would wake them) and listed in the result
+   for you to close. A sleeping pane cannot resume after the switch, because its transcript moved
+   with the old account, so close it rather than waking it.
+6. **Result.** The worker keeps the switch state in its storage, so a panel opened later, or after
+   the worker restarted, shows it; a switch whose worker stopped midway is shown as interrupted
+   instead of leaving the panel busy. A notification and the panel show the account switched to, how many new sessions
    opened, the sessions that could not be handed over (with the reason) and the old tabs to close.
 
 Sessions are not resumed: after the switch the old account's history is gone from
@@ -59,7 +75,8 @@ orca plugin open local.ccacc-switcher --panel ccacc-switcher
 or install it from Git with `orca plugin install https://github.com/geminiwen/ccacc-orca-plugin`.
 
 The plugin asks for: running its own Node worker, `workspace:read` (list workspaces),
-`agent:read` (list their agents), `notifications:show` and `settings:own`.
+`agent:read` (list their agents), `notifications:show`, `settings:own` and `storage:own` (the
+switch state).
 
 ### Settings
 
@@ -78,7 +95,7 @@ and `NO_COLOR=1`, and no stdin.
   A row with a `terminalId` is a **running terminal pane**. Rows without one are either a sleeping
   pane or a chat tab: Orca's plugin projection sets `terminalId` to null whenever no live terminal
   matches the pane.
-- To tell those two apart the plugin reads the transcript's `entrypoint`. Orca starts its native
+- To tell those two apart the plugin reads the transcript's most recent `entrypoint`. Orca starts its native
   Claude chats with `CLAUDE_CODE_ENTRYPOINT=orca` (Orca source
   `src/shared/agent-launch/startup/claude-chat-entrypoint.ts`), which Claude Code records on every
   transcript line; terminal panes run the plain CLI and record `cli`. So `orca` means **chat tab**,
@@ -98,11 +115,14 @@ and `NO_COLOR=1`, and no stdin.
   The output is built from an allowlist, so every other record type (session owner, API requests,
   attachments, cost state, …) and every metadata field (session id, uuids, request ids, message ids,
   version, entrypoint, cwd, …) never reaches it.
-- The old account's email, account id and organization id (from the transcript's session-owner
-  records, from `~/.claude.json` `oauthAccount` and from `ccacc list --json`) are replaced with
-  `[old-account-email]`, `[old-account-id]` and `[old-org-id]`, and the old session id with
-  `[old-session-id]`, ignoring case. This happens before anything is shortened, so a cut never
-  leaves part of one. Other UUIDs are kept.
+- The old account's email, account id, organization id, display and full name and organization
+  name (from the transcript's own records, from `~/.claude.json` `oauthAccount`, from ccacc's backup
+  `~/.claude/accounts/<active>.json` and from `ccacc list --json`) are replaced with
+  `[old-account-email]`, `[old-account-id]`, `[old-org-id]`, `[old-account-name]` and
+  `[old-org-name]`, and the old session id with `[old-session-id]`. Matching ignores case and also
+  covers URL-encoded forms (`%40`) and UUIDs written without hyphens; names match only as whole
+  words, so a name like "Max" does not touch "maximum". This happens before anything is shortened,
+  so a cut never leaves part of one. Other UUIDs are kept.
 - Only the newest ~100 KB of conversation is kept, cut at a message boundary, with
   `(earlier conversation omitted)` where it was cut.
 
@@ -110,8 +130,8 @@ and `NO_COLOR=1`, and no stdin.
 
 - The new session sees a summary-free transcript excerpt, not the old session's real state: open
   todo lists, plan mode, background shells and subagent transcripts are not carried over.
-- Identifiers are matched as written. An email that a tool printed URL-encoded or split across
-  lines, or the old account's name typed in free text, is not replaced.
+- Identifiers split across lines, escaped in other ways (for example inside a JSON string with
+  `\u` escapes), or nicknames that differ from the login's names are not replaced.
 - The handoff file name and the new session's first prompt contain the old session id.
 - Sessions whose transcript is missing or found twice, and sessions on SSH or paired hosts, are not
   handed over; the result lists the local ones.

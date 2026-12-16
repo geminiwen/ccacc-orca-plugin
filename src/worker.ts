@@ -3,7 +3,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { ListAnswer, SwitchAnswer, SwitchResult } from './protocol.ts'
+import type { ListAnswer, SwitchAnswer, SwitchResult, SwitchState } from './protocol.ts'
 import { expandHome, runProcess } from './run.ts'
 import { listAccounts, performSwitch, summarize } from './switch.ts'
 
@@ -34,9 +34,43 @@ function text(value: unknown, fallback: string): string {
   return typeof value === 'string' && value.trim() ? value.trim() : fallback
 }
 
+/** Where the worker keeps the switch state, so a restarted worker (or a reopened panel) knows it. */
+export const STATE_KEY = 'switchState'
+
+interface StoredState {
+  running: boolean
+  account: string
+  startedAt: number
+  result: SwitchResult | null
+}
+
+function isStoredState(value: unknown): value is StoredState {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as StoredState).running === 'boolean' &&
+    typeof (value as StoredState).account === 'string' &&
+    typeof (value as StoredState).startedAt === 'number'
+  )
+}
+
+/** The result recorded for a switch whose worker stopped before it finished. */
+export function interruptedResult(stored: StoredState, now = Date.now()): SwitchResult {
+  return {
+    ok: false,
+    account: stored.account,
+    error:
+      '上一次切换没有正常结束：插件进程在切换途中退出了。请先确认当前登录的是哪个账号（ccacc list）、哪些 Claude 会话还开着，再决定要不要重试。',
+    opened: 0,
+    failures: [],
+    leftOpen: [],
+    finishedAt: now
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
-  let running: Promise<SwitchResult> | null = null
-  let last: SwitchResult | null = null
+  // The running switch lives in this process: a worker that restarts has none, whatever storage says.
+  let running: { job: Promise<SwitchResult>; account: string; startedAt: number; step: string } | null = null
 
   const settings = async () => {
     const all = (await orca.settings.get()) as Record<string, unknown>
@@ -45,6 +79,34 @@ export default function activate(orca: OrcaWorkerApi): void {
       orcaPath: resolveOrcaPath(text(all.orcaPath, '')),
       handoffDir: expandHome(text(all.handoffDir, DEFAULT_HANDOFF_DIR))
     }
+  }
+
+  const save = async (state: StoredState): Promise<void> => {
+    try {
+      await orca.storage.set(STATE_KEY, state as unknown as Parameters<typeof orca.storage.set>[1])
+    } catch (error) {
+      orca.log(`saving the switch state failed: ${(error as Error).message}`)
+    }
+  }
+
+  /** The stored state; a record still marked running without a switch in this process was cut short. */
+  const currentState = async (): Promise<SwitchState> => {
+    if (running) {
+      return { running: true, account: running.account, startedAt: running.startedAt, step: running.step, result: null }
+    }
+    let stored: unknown = null
+    try {
+      stored = await orca.storage.get(STATE_KEY)
+    } catch {
+      stored = null
+    }
+    if (!isStoredState(stored)) return { running: false, account: null, startedAt: null, step: null, result: null }
+    if (stored.running && !running) {
+      const result = interruptedResult(stored)
+      await save({ ...stored, running: false, result })
+      return { running: false, account: stored.account, startedAt: stored.startedAt, step: null, result }
+    }
+    return { running: false, account: stored.account, startedAt: stored.startedAt, step: null, result: stored.result }
   }
 
   orca.panels.handle('ccacc.list', async (): Promise<ListAnswer> => {
@@ -58,16 +120,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('ccacc.lastResult', async () => last)
+  orca.panels.handle('ccacc.state', () => currentState())
 
   orca.panels.handle('ccacc.switch', async ({ name }): Promise<SwitchAnswer> => {
     if (typeof name !== 'string' || !name) return { started: false, reason: '没有选账号' }
-    let currentStep = '准备切换'
     const config = await settings()
     // Checked after the last await, so two quick presses never start two switches.
     if (running) return { started: false, reason: '已经有一次切换在进行' }
     const claude = claudePaths()
-    const job = performSwitch(
+    const startedAt = Date.now()
+    const current = { job: null as unknown as Promise<SwitchResult>, account: name, startedAt, step: '准备切换' }
+    running = current
+    const saved = save({ running: true, account: name, startedAt, result: null })
+    current.job = performSwitch(
       {
         host: orca.host as unknown as { call(method: string, params?: unknown): Promise<unknown> },
         run: runProcess,
@@ -77,7 +142,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         claudeDir: claude.dir,
         claudeJsonPath: claude.json,
         progress: (step) => {
-          currentStep = step
+          current.step = step
           orca.panels.post('ccacc.switch.progress', { step })
         },
         log: (message) => orca.log(message)
@@ -94,14 +159,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         finishedAt: Date.now()
       })
     )
-    running = job
     // Orca stops a worker that is quiet for 5 minutes; a post counts as activity, and ccacc use
     // can take a while, so repeat the current step every minute until the switch ends.
-    const heartbeat = setInterval(() => orca.panels.post('ccacc.switch.progress', { step: currentStep }), 60_000)
+    const heartbeat = setInterval(() => orca.panels.post('ccacc.switch.progress', { step: current.step }), 60_000)
     // Not tied to the request's signal: the switch always runs to the end, and reports by post.
-    void job.then(async (result) => {
+    void current.job.then(async (result) => {
       clearInterval(heartbeat)
-      last = result
+      await saved
+      await save({ running: false, account: name, startedAt, result })
       running = null
       orca.panels.post('ccacc.switch.finished', result)
       try {

@@ -44,16 +44,35 @@ function pickSelection(answer: ListAnswer, current: string | null): string | nul
   return answer.accounts.find((a) => !a.active)?.name ?? answer.accounts[0]?.name ?? null
 }
 
+/**
+ * Asks the worker whether a switch runs. It is the only judge: a worker that restarted mid-switch
+ * reports the switch as interrupted, so the panel never stays busy for a switch nobody runs.
+ */
+async function loadState(): Promise<void> {
+  try {
+    const state = await plugin.request('ccacc.state')
+    set(busy, state.running)
+    set(step, state.running ? state.step : null)
+    if (!state.running && state.result && read(result)?.finishedAt !== state.result.finishedAt) {
+      set(result, state.result)
+    }
+  } catch {
+    // The worker could not answer: leave what the panel shows.
+  }
+}
+
 async function refresh(): Promise<void> {
   set(list, { status: 'loading' })
   try {
     const answer = await plugin.request('ccacc.list')
     set(list, answer)
-    set(busy, answer.busy || read(busy))
+    set(busy, answer.busy)
+    if (!answer.busy) set(step, null)
     set(selected, pickSelection(answer, read(selected)))
   } catch (error) {
     set(list, { ok: false, error: `读取账号失败：${(error as Error).message}`, busy: read(busy) })
   }
+  await loadState()
 }
 
 async function confirmSwitch(): Promise<void> {
@@ -91,12 +110,6 @@ export function setup(ctx: PanelContext): void {
     })
   )
   void refresh()
-  void plugin
-    .request('ccacc.lastResult')
-    .then((last) => {
-      if (last && read(result) === null) set(result, last)
-    })
-    .catch(() => {})
 }
 
 function NoteList({ notes }: { notes: SessionNote[] }) {
@@ -208,7 +221,7 @@ export default function Panel() {
         <Button tone="danger" disabled={switchDisabled} onPress={confirmSwitch}>
           确认切换
         </Button>
-        <IconButton icon="refresh" label="刷新账号列表" variant="ghost" disabled={isBusy} onPress={refresh} />
+        <IconButton icon="refresh" label="刷新账号列表" variant="ghost" onPress={refresh} />
       </Row>
       {chosen ? <Details account={chosen} /> : null}
       <Text size="xs" tone="warning">

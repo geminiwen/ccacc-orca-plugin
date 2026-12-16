@@ -11,6 +11,11 @@ export const MISSING = '40000000-0000-4000-8000-000000000004'
 export const OLD_EMAIL = 'old.owner@example.test'
 export const OLD_ACCOUNT = 'aaaaaaaa-0000-4000-8000-0000000000aa'
 export const OLD_ORG = 'bbbbbbbb-0000-4000-8000-0000000000bb'
+export const OLD_NAME = 'Pat Example'
+export const OLD_DISPLAY = 'patex'
+export const OLD_ORG_NAME = 'Example Widgets Org'
+/** Only in ccacc's backup of the active login, not in the live .claude.json. */
+export const BACKUP_EMAIL = 'pat.backup@example.test'
 
 export const WORKSPACES = {
   workspaces: [
@@ -32,8 +37,7 @@ export const AGENTS: Record<string, unknown> = {
   'identity:fake-two': {
     agents: [
       { terminalId: null, title: 'Chat about docs', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: CHAT },
-      { terminalId: null, title: 'Lost one', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: MISSING },
-      { terminalId: 'term_none', title: 'No session', agent: 'claude', state: 'working', stateStartedAt: 1, sessionId: null }
+      { terminalId: null, title: 'Lost one', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: MISSING }
     ]
   },
   'repo9::/remote/wt': {
@@ -41,11 +45,26 @@ export const AGENTS: Record<string, unknown> = {
   }
 }
 
-function transcript(sessionId: string, entrypoint: string, words: string): string {
+function transcript(sessionId: string, entrypoints: [string, string], words: string): string {
+  const [first, last] = entrypoints
   return [
     { type: 'session-owner', sessionId, accountUuid: OLD_ACCOUNT, organizationUuid: OLD_ORG },
-    { type: 'user', sessionId, entrypoint, uuid: 'u1', message: { role: 'user', content: `${words} — ping ${OLD_EMAIL} re ${sessionId}` } },
-    { type: 'assistant', sessionId, entrypoint, uuid: 'u2', message: { role: 'assistant', content: [{ type: 'text', text: `Done for ${OLD_ACCOUNT}.` }] } }
+    { type: 'user', sessionId, entrypoint: first, uuid: 'u1', message: { role: 'user', content: `${words} — ping ${OLD_EMAIL} re ${sessionId}` } },
+    {
+      type: 'assistant',
+      sessionId,
+      entrypoint: last,
+      uuid: 'u2',
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'text',
+            text: `Done for ${OLD_ACCOUNT} (${OLD_ACCOUNT.replace(/-/g, '')}), ${OLD_NAME} aka ${OLD_DISPLAY} of ${OLD_ORG_NAME}; mailto:${encodeURIComponent(OLD_EMAIL)} and ${BACKUP_EMAIL}.`
+          }
+        ]
+      }
+    }
   ]
     .map((r) => JSON.stringify(r))
     .join('\n')
@@ -64,14 +83,27 @@ export function makeClaudeDir(): FakeEnv {
   const claudeDir = join(root, 'claude')
   mkdirSync(join(claudeDir, 'projects', '-fake-wt-one'), { recursive: true })
   mkdirSync(join(claudeDir, 'projects', '-fake-wt-two'), { recursive: true })
-  writeFileSync(join(claudeDir, 'projects', '-fake-wt-one', `${RUNNING}.jsonl`), transcript(RUNNING, 'cli', 'running work'))
-  writeFileSync(join(claudeDir, 'projects', '-fake-wt-one', `${SLEEPING}.jsonl`), transcript(SLEEPING, 'cli', 'sleeping work'))
-  writeFileSync(join(claudeDir, 'projects', '-fake-wt-two', `${CHAT}.jsonl`), transcript(CHAT, 'orca', 'chat work'))
+  writeFileSync(join(claudeDir, 'projects', '-fake-wt-one', `${RUNNING}.jsonl`), transcript(RUNNING, ['cli', 'cli'], 'running work'))
+  writeFileSync(join(claudeDir, 'projects', '-fake-wt-one', `${SLEEPING}.jsonl`), transcript(SLEEPING, ['orca', 'cli'], 'sleeping work'))
+  writeFileSync(join(claudeDir, 'projects', '-fake-wt-two', `${CHAT}.jsonl`), transcript(CHAT, ['cli', 'orca'], 'chat work'))
   const claudeJson = join(claudeDir, '.claude.json')
   writeFileSync(
     claudeJson,
-    JSON.stringify({ oauthAccount: { emailAddress: OLD_EMAIL, accountUuid: OLD_ACCOUNT, organizationUuid: OLD_ORG } })
+    JSON.stringify({
+      oauthAccount: {
+        emailAddress: OLD_EMAIL,
+        accountUuid: OLD_ACCOUNT,
+        organizationUuid: OLD_ORG,
+        displayName: OLD_DISPLAY,
+        fullName: OLD_NAME,
+        organizationName: OLD_ORG_NAME,
+        organizationRole: 'admin'
+      }
+    })
   )
+  // ccacc's backup of the active account ("work").
+  mkdirSync(join(claudeDir, 'accounts'), { recursive: true })
+  writeFileSync(join(claudeDir, 'accounts', 'work.json'), JSON.stringify({ oauthAccount: { emailAddress: BACKUP_EMAIL } }))
   return { root, claudeDir, claudeJson, handoffDir: join(root, 'handoff') }
 }
 
@@ -114,7 +146,9 @@ exit 64
     `#!/bin/bash
 dir="$(cd "$(dirname "$0")" && pwd)"
 echo "orca $*" >> "$dir/calls.log"
-echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_new"}}}'
+if [ "$1" = account ]; then echo '{"ok":true,"result":{"accounts":[],"activeAccountId":null,"activeAccountIdsByRuntime":{"host":null,"wsl":{}}}}'; exit 0; fi
+if [ "$1" = terminal ]; then echo '{"ok":true,"result":{}}'; exit 0; fi
+echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_new"},"prompt":{"outcome":"handed-to-terminal"}}}'
 `
   )
   chmodSync(ccacc, 0o755)
