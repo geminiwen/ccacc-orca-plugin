@@ -6,9 +6,9 @@ import {
   Callout,
   EmptyState,
   IconButton,
+  KeyValue,
   plugin,
   read,
-  RelativeTime,
   Row,
   Select,
   set,
@@ -30,6 +30,36 @@ const startError = atom<string | null>(null)
 
 export function optionLabel(account: Account): string {
   return `${account.name} · ${account.plan ?? '未知套餐'}${account.active ? ' (当前)' : ''}`
+}
+
+const pad = (n: number): string => String(n).padStart(2, '0')
+
+/** "约 23 小时后" / "约 3 天 5 小时后" / "约 40 分钟后"; past times are "已过"。 */
+export function untilText(seconds: number, nowMs: number = Date.now()): string {
+  const minutes = Math.floor((seconds * 1000 - nowMs) / 60_000)
+  if (minutes < 0) return '已过'
+  if (minutes < 60) return `约 ${minutes} 分钟后`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `约 ${hours} 小时后`
+  const days = Math.floor(hours / 24)
+  const rest = hours % 24
+  return rest > 0 && days < 7 ? `约 ${days} 天 ${rest} 小时后` : `约 ${days} 天后`
+}
+
+/** "12月18日 15:00（约 23 小时后）" in this Mac's timezone; "未知" when null. */
+export function whenText(seconds: number | null, nowMs: number = Date.now()): string {
+  if (seconds === null) return '未知'
+  const date = new Date(seconds * 1000)
+  const at = `${date.getMonth() + 1}月${date.getDate()}日 ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return `${at}（${untilText(seconds, nowMs)}）`
+}
+
+/** Login expiry tone: red once expired, amber within 7 days. */
+export function expiryTone(seconds: number | null, nowMs: number = Date.now()): 'danger' | 'warning' | undefined {
+  if (seconds === null) return undefined
+  const left = seconds * 1000 - nowMs
+  if (left <= 0) return 'danger'
+  return left < 7 * 86_400_000 ? 'warning' : undefined
 }
 
 function accounts(): Account[] {
@@ -155,17 +185,21 @@ function ResultView({ value }: { value: SwitchResult }) {
 
 function Details({ account }: { account: Account }) {
   return (
-    <Stack gap="xs">
-      <Text size="sm">{`邮箱：${account.email ?? '未知'}`}</Text>
-      <Text size="sm">
-        周额度重置：
-        {account.weeklyResetAt !== null ? <RelativeTime at={account.weeklyResetAt * 1000} /> : '未知'}
-      </Text>
-      <Text size="sm">
-        登录过期：
-        {account.loginExpiresAt !== null ? <RelativeTime at={account.loginExpiresAt * 1000} /> : '未知'}
-      </Text>
-    </Stack>
+    <Box border radius="md" padding="md" background="card">
+      <KeyValue
+        items={[
+          { label: '账号名称', value: account.active ? `${account.name}（当前）` : account.name },
+          { label: '套餐', value: account.plan ?? '未知' },
+          { label: '邮箱', value: account.email ?? '未知' },
+          { label: '周额度重置', value: whenText(account.weeklyResetAt) },
+          {
+            label: '登录过期',
+            value: account.loginExpiresAt !== null && account.loginExpiresAt * 1000 <= Date.now() ? '已过期' : whenText(account.loginExpiresAt),
+            ...(expiryTone(account.loginExpiresAt) ? { tone: expiryTone(account.loginExpiresAt) } : {})
+          }
+        ]}
+      />
+    </Box>
   )
 }
 
@@ -207,7 +241,7 @@ export default function Panel() {
   const switchDisabled = isBusy || !chosen || chosen.active
   return (
     <Stack gap="md">
-      <Row gap="xs" align="end">
+      <Row gap="sm" align="center">
         <Box grow>
           <Select
             label="账号"
@@ -218,15 +252,12 @@ export default function Panel() {
             onChange={(value) => set(selected, value)}
           />
         </Box>
-        <Button tone="danger" disabled={switchDisabled} onPress={confirmSwitch}>
+        <Button variant="solid" tone="accent" disabled={switchDisabled} onPress={confirmSwitch}>
           确认切换
         </Button>
         <IconButton icon="refresh" label="刷新账号列表" variant="ghost" onPress={refresh} />
       </Row>
       {chosen ? <Details account={chosen} /> : null}
-      <Text size="xs" tone="warning">
-        切换会关闭这台 Mac 上所有正在运行的 Claude 进程，包括 Orca 之外的。
-      </Text>
       {isBusy ? <Spinner label={read(step) ?? '正在切换'} /> : null}
       {failedStart ? (
         <Callout tone="danger" title="没有开始切换">

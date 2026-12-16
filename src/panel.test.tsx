@@ -39,6 +39,26 @@ function host(list: ListAnswer | (() => ListAnswer), extra: Record<string, unkno
 
 const switchButton = { role: 'button', text: '确认切换' } as const
 
+/** The account details KeyValue as { label: value }. */
+function detailsOf(p: TestPanel): Record<string, unknown> {
+  const items = (p.find({ type: 'KeyValue' })?.props.items ?? []) as { label: string; value: unknown }[]
+  return Object.fromEntries(items.map((item) => [item.label, item.value]))
+}
+
+test('time and expiry formatting', () => {
+  const now = Date.UTC(2026, 11, 17, 0, 0, 0)
+  const s = now / 1000
+  assert.equal(panelModule.untilText(s + 40 * 60, now), '约 40 分钟后')
+  assert.equal(panelModule.untilText(s + 23 * 3600 + 59 * 60, now), '约 23 小时后')
+  assert.equal(panelModule.untilText(s + 3 * 86400 + 5 * 3600, now), '约 3 天 5 小时后')
+  assert.equal(panelModule.untilText(s + 26 * 86400 + 5 * 3600, now), '约 26 天后')
+  assert.equal(panelModule.untilText(s - 60, now), '已过')
+  assert.equal(panelModule.whenText(null, now), '未知')
+  assert.equal(panelModule.expiryTone(s - 1, now), 'danger')
+  assert.equal(panelModule.expiryTone(s + 3 * 86400, now), 'warning')
+  assert.equal(panelModule.expiryTone(s + 30 * 86400, now), undefined)
+})
+
 test('lists accounts as "name · plan" with the active one marked, and picks a non-active one', async () => {
   panel = await mount(panelModule, { host: host(LIST) })
   const select = panel.find({ label: '账号' })
@@ -49,9 +69,14 @@ test('lists accounts as "name · plan" with the active one marked, and picks a n
     ['work · Max (当前)', 'home · 未知套餐']
   )
   assert.equal(panel.valueOf({ label: '账号' }), 'home')
-  assert.ok(panel.find({ text: '邮箱：new@example.test' }))
-  assert.ok(panel.find({ text: /登录过期：\s*未知/ }))
-  assert.ok(panel.find({ text: /关闭这台 Mac 上所有正在运行的 Claude 进程/ }))
+  const details = detailsOf(panel)
+  assert.equal(details['账号名称'], 'home')
+  assert.equal(details['套餐'], '未知')
+  assert.equal(details['邮箱'], 'new@example.test')
+  assert.equal(details['登录过期'], '未知')
+  assert.match(String(details['周额度重置']), /^\d+月\d+日 \d\d:\d\d（/)
+  assert.equal(panel.find({ text: /关闭这台 Mac/ }), null)
+  assert.equal(panel.find(switchButton)?.props.tone, 'accent')
   assert.equal(panel.find(switchButton)?.disabled, false)
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
@@ -62,7 +87,9 @@ test('the button is disabled when the active account is selected', async () => {
   panel = await mount(panelModule, { host: host(LIST) })
   await panel.select({ label: '账号' }, 'work')
   assert.equal(panel.find(switchButton)?.disabled, true)
-  assert.ok(panel.find({ text: '邮箱：old@example.test' }))
+  const details = detailsOf(panel)
+  assert.equal(details['账号名称'], 'work（当前）')
+  assert.equal(details['邮箱'], 'old@example.test')
 })
 
 test('busy while switching, then shows the result', async () => {
