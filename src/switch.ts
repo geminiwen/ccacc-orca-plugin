@@ -23,9 +23,6 @@ export interface SwitchDeps {
   claudeJsonPath: string
   /** The cross-process switch lock (see lock.ts). */
   lockPath: string
-  /** How long `ccacc use` may run before it is stopped (default 5 min), and the SIGTERM→SIGKILL grace (default 10 s). */
-  ccaccUseTimeoutMs?: number
-  killGraceMs?: number
   progress(step: string): void
   log(message: string): void
 }
@@ -51,7 +48,6 @@ export interface ListedAccounts {
 }
 
 const CCACC_LIST_TIMEOUT_MS = 30_000
-const CCACC_USE_TIMEOUT_MS = 5 * 60_000
 const ORCA_TIMEOUT_MS = 90_000
 
 // ---------------------------------------------------------------------------------------------
@@ -237,14 +233,20 @@ export async function listLocalAgents(deps: Pick<SwitchDeps, 'host'>): Promise<L
   return { rows: rowsByWorkspace, claudeIds }
 }
 
+/** A listed session that cannot be handed over, and why. */
+export interface SkippedSession {
+  sessionId: string
+  note: SessionNote
+}
+
 /** The sessions of a listing, each with its transcript; sessions that cannot be handed over land in `skipped`. */
 export async function buildSessions(
   listing: LocalAgents,
   claudeDir: string
-): Promise<{ sessions: SnapshotSession[]; skipped: SessionNote[] }> {
+): Promise<{ sessions: SnapshotSession[]; skipped: SkippedSession[] }> {
   const rowsByWorkspace = listing.rows
   const sessions: SnapshotSession[] = []
-  const skipped: SessionNote[] = []
+  const skipped: SkippedSession[] = []
   const seen = new Set<string>()
   for (const { workspace, agents } of rowsByWorkspace) {
     // Live panes first, so a session shown twice keeps its running pane.
@@ -256,15 +258,18 @@ export async function buildSessions(
       seen.add(sessionId)
       const title = agent.title?.trim() || 'Claude'
       if (!SESSION_ID.test(sessionId)) {
-        skipped.push({ title, workspace: workspace.name, reason: '会话 ID 格式不认识' })
+        skipped.push({ sessionId, note: { title, workspace: workspace.name, reason: '会话 ID 格式不认识' } })
         continue
       }
       const transcripts = await findTranscripts(claudeDir, sessionId)
       if (transcripts.length !== 1) {
         skipped.push({
-          title,
-          workspace: workspace.name,
-          reason: transcripts.length === 0 ? '找不到会话记录文件' : `找到 ${transcripts.length} 个同名会话记录文件`
+          sessionId,
+          note: {
+            title,
+            workspace: workspace.name,
+            reason: transcripts.length === 0 ? '找不到会话记录文件' : `找到 ${transcripts.length} 个同名会话记录文件`
+          }
         })
         continue
       }
@@ -292,7 +297,7 @@ export async function buildSessions(
 /** Both steps at once: list, then find each session's transcript. */
 export async function snapshotSessions(
   deps: Pick<SwitchDeps, 'host' | 'claudeDir'>
-): Promise<{ sessions: SnapshotSession[]; skipped: SessionNote[] }> {
+): Promise<{ sessions: SnapshotSession[]; skipped: SkippedSession[] }> {
   return buildSessions(await listLocalAgents(deps), deps.claudeDir)
 }
 
@@ -524,6 +529,18 @@ async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: num
       : done({ error: `读取 Orca 里的会话失败，所以没有切换：${(error as Error).message}` })
   const written = new Map<string, string>()
   const writeFailures = new Map<string, SessionNote>()
+  // What every build so far found per session id; later builds win.
+  const knownSessions = new Map<string, SnapshotSession>()
+  const lastSkipped = new Map<string, SessionNote>()
+  const build = async (from: LocalAgents) => {
+    const result = await buildSessions(from, deps.claudeDir)
+    for (const session of result.sessions) {
+      knownSessions.set(session.sessionId, session)
+      lastSkipped.delete(session.sessionId)
+    }
+    for (const entry of result.skipped) lastSkipped.set(entry.sessionId, entry.note)
+    return result
+  }
   const writeHandoffs = async (sessions: readonly SnapshotSession[]): Promise<void> => {
     deps.progress(`整理 ${sessions.length} 个会话的交接文件`)
     for (const session of sessions) {
@@ -550,15 +567,17 @@ async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: num
   let built: Awaited<ReturnType<typeof buildSessions>>
   try {
     listing = await listLocalAgents(deps)
-    built = await buildSessions(listing, deps.claudeDir)
+    built = await build(listing)
   } catch (error) {
     return refusedSnapshot(error)
   }
   await writeHandoffs(built.sessions)
-  const seen = new Set(listing.claudeIds)
-  // The light check: ids only, no transcript reading or rewriting, so the gap between the last
-  // check and the kill is as short as it can be. It is still not atomic: a session opened in that
-  // gap is closed without a handoff.
+  // Then the light check: ids only, no transcript reading or rewriting, so the gap between the last
+  // check and the kill is as short as it can be. Every id it lists must have a written handoff: an
+  // id without one (new, or whose transcript was missing or unwritable before) gets one more try,
+  // and the check runs again. An id that fails that try too is reported, not retried. The last
+  // check and the kill are still not atomic: a session opened in that gap is closed without a handoff.
+  const gaveUp = new Set<string>()
   let settled = false
   for (let check = 0; check < MAX_RESNAPSHOTS; check++) {
     deps.progress('再确认一次有没有新开的 Claude 会话')
@@ -567,40 +586,51 @@ async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: num
     } catch (error) {
       return refusedSnapshot(error)
     }
-    const fresh = [...listing.claudeIds].filter((id) => !seen.has(id))
-    if (fresh.length === 0) {
+    const pending = [...listing.claudeIds].filter((id) => !written.has(id) && !gaveUp.has(id))
+    if (pending.length === 0) {
       settled = true
       break
     }
     try {
-      built = await buildSessions(listing, deps.claudeDir)
+      built = await build(listing)
     } catch (error) {
       return refusedSnapshot(error)
     }
-    await writeHandoffs(built.sessions.filter((session) => fresh.includes(session.sessionId)))
-    for (const id of listing.claudeIds) seen.add(id)
+    await writeHandoffs(built.sessions.filter((session) => pending.includes(session.sessionId)))
+    for (const id of pending) if (!written.has(id)) gaveUp.add(id)
   }
   if (!settled) {
     return done({
       error: `切换前反复检查，一直有新的 Claude 会话打开（检查了 ${MAX_RESNAPSHOTS + 1} 次），所以没有切换。请等会话都开好后再试。`
     })
   }
-  // The sessions to hand over: the last full build, minus any the final check no longer lists.
+  // Reconcile with the final list: what it names and has a handoff is opened again, the rest is
+  // reported. A session the final check no longer lists is neither.
   const finalIds = listing.claudeIds
-  const snapshot = {
-    sessions: built.sessions.filter((session) => finalIds.has(session.sessionId)),
-    skipped: built.skipped
+  const ready: { session: SnapshotSession; path: string }[] = []
+  // Every listed session with a transcript, handed over or not: their old panes are settled in step 5.
+  const finalSessions = [...finalIds].flatMap((id) => {
+    const session = knownSessions.get(id)
+    return session ? [session] : []
+  })
+  for (const id of finalIds) {
+    const session = knownSessions.get(id)
+    const path = written.get(id)
+    if (session && path) {
+      ready.push({ session, path })
+      continue
+    }
+    failures.push(
+      writeFailures.get(id) ??
+        lastSkipped.get(id) ?? { title: session?.title ?? 'Claude', workspace: session?.workspaceName ?? '', reason: '没写出交接文件' }
+    )
   }
-  const ready = snapshot.sessions
-    .filter((session) => written.has(session.sessionId))
-    .map((session) => ({ session, path: written.get(session.sessionId)! }))
-  failures.push(...snapshot.skipped, ...[...writeFailures.entries()].filter(([id]) => finalIds.has(id)).map(([, note]) => note))
 
   // 3. The switch itself. Never aborted midway: it kills Claude and moves files.
   deps.progress(`切换到 ${target}（会关闭本机所有 Claude 进程）`)
   const use = await deps.run(deps.ccaccPath, ['use', target, '--close-claude'], {
-    timeoutMs: deps.ccaccUseTimeoutMs ?? CCACC_USE_TIMEOUT_MS,
-    ...(deps.killGraceMs !== undefined ? { killGraceMs: deps.killGraceMs } : {}),
+    // Never stopped: ccacc runs to its own end, however long, and the lock is held until then.
+    timeoutMs: null,
     // A worker restart leaves ccacc running: its pid keeps the lock held until it ends.
     onSpawn: (pid) => void holdFor(pid).catch(() => {})
   })
@@ -649,7 +679,7 @@ async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: num
   }
 
   // 5. Close the old running panes whose work moved on; leave sleeping panes and chats alone.
-  for (const session of snapshot.sessions) {
+  for (const session of finalSessions) {
     const note = { title: session.title, workspace: session.workspaceName }
     if (session.surface === 'running-pane' && session.terminalId && launched.includes(session)) {
       const closed = await runOrca(deps, ['terminal', 'close', '--terminal', session.terminalId])

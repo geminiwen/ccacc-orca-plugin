@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { runProcess, type RunResult, type Runner } from '../src/run.ts'
@@ -19,7 +19,6 @@ import {
   OLD_ORG_NAME,
   RUNNING,
   SLEEPING,
-  stubbornScript,
   WORKSPACES
 } from './support.ts'
 
@@ -121,7 +120,11 @@ test('snapshot, then handoff files, then ccacc, then launches, then closing the 
     'workspace.list',
     'agents.list repo1::/fake/wt-one',
     'agents.list identity:fake-two',
-    // the SSH workspace is never asked; a second snapshot finds nothing new
+    // the SSH workspace is never asked; MISSING (no transcript) gets one more try...
+    'workspace.list',
+    'agents.list repo1::/fake/wt-one',
+    'agents.list identity:fake-two',
+    // ...and the next check finds nothing new
     'workspace.list',
     'agents.list repo1::/fake/wt-one',
     'agents.list identity:fake-two',
@@ -425,37 +428,51 @@ test('the surface follows the last entrypoint in the transcript', async () => {
   assert.equal(transcriptEntrypoint('{"x":1}'), null)
 })
 
-test('a timed-out ccacc use is stopped and the lock is released only after it has exited', async () => {
+test('ccacc use is never stopped: the switch waits for it and holds the lock until it exits', async () => {
   const h = harness()
   const lockPath = join(h.env.root, 'switch.lock')
-  const { path } = stubbornScript(h.env.root)
+  const slow = join(h.env.root, 'slow-ccacc')
+  writeFileSync(slow, '#!/bin/bash\nsleep 1.5\nexit 0\n')
+  chmodSync(slow, 0o755)
+  let useOptions: Parameters<Runner>[2]
   let ccaccPid = 0
-  let lockWhileWaiting: { pids: number[] } | null = null
+  let lockWhileRunning: { pids: number[] } | null = null
   const run = h.deps.run
   h.deps.run = async (command, args, options) => {
     if (command !== 'ccacc' || args[0] !== 'use') return run(command, args, options)
-    const pending = runProcess(path, args, {
+    useOptions = options
+    h.events.push(`ccacc use ${args[1]}`)
+    const pending = runProcess(slow, [], {
       ...options,
       onSpawn: (pid) => {
         ccaccPid = pid
         options?.onSpawn?.(pid)
       }
     })
-    // Past the timeout, inside the grace period: the child ignores SIGTERM and still holds the lock.
-    await new Promise((resolve) => setTimeout(resolve, 1300))
-    lockWhileWaiting = JSON.parse(readFileSync(lockPath, 'utf8'))
-    assert.equal(pidAlive(ccaccPid), true)
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    lockWhileRunning = JSON.parse(readFileSync(lockPath, 'utf8'))
     return pending
   }
-  h.deps.ccaccUseTimeoutMs = 1000
-  h.deps.killGraceMs = 800
   const result = await performSwitch(h.deps, 'home')
-  assert.equal(result.ok, false)
-  assert.match(result.error ?? '', /ccacc use 失败：.*已被停止/)
-  assert.ok(lockWhileWaiting!.pids.includes(ccaccPid))
+  assert.equal(result.ok, true)
+  assert.equal(useOptions?.timeoutMs, null)
+  assert.ok(lockWhileRunning!.pids.includes(ccaccPid))
   assert.equal(pidAlive(ccaccPid), false)
   assert.ok(!existsSync(lockPath))
-  assert.ok(!h.events.some((e) => e.startsWith('orca agent')))
+})
+
+test('read-only commands keep a timeout', async () => {
+  const h = harness()
+  const timeouts: string[] = []
+  const run = h.deps.run
+  h.deps.run = async (command, args, options) => {
+    timeouts.push(`${command} ${args[0]} ${args[1] ?? ''}`.trim() + ` ${options?.timeoutMs === null ? 'none' : typeof options?.timeoutMs}`)
+    return run(command, args, options)
+  }
+  await performSwitch(h.deps, 'home')
+  assert.ok(timeouts.includes('ccacc list --json number'))
+  assert.ok(timeouts.includes('ccacc use home none'))
+  for (const entry of timeouts.filter((e) => e.startsWith('orca'))) assert.match(entry, / number$/)
 })
 
 test('a session gone by the final check is not relaunched', async () => {
@@ -466,4 +483,47 @@ test('a session gone by the final check is not relaunched', async () => {
   assert.equal(result.ok, true)
   assert.equal(result.opened, 2)
   assert.ok(!h.events.includes('orca agent launch chat'))
+})
+
+/** The agents table with only some of the fixture's Claude sessions listed. */
+function only(ids: string[]): Record<string, unknown> {
+  const pick = (key: string) => ({
+    agents: ((AGENTS[key] as { agents: { sessionId: string; agent: string }[] }).agents).filter(
+      (agent) => agent.agent !== 'claude' || ids.includes(agent.sessionId)
+    )
+  })
+  return { ...AGENTS, 'repo1::/fake/wt-one': pick('repo1::/fake/wt-one'), 'identity:fake-two': pick('identity:fake-two') }
+}
+
+test('a session seen before its transcript existed is handed over once the transcript appears', async () => {
+  // Listings (two agents.list calls each): [A] with no transcript yet, [B], then [A, B] from then on.
+  const env0 = harness()
+  const chatTranscript = join(env0.env.claudeDir, 'projects', '-fake-wt-two', `${CHAT}.jsonl`)
+  const saved = readFileSync(chatTranscript, 'utf8')
+  rmSync(chatTranscript)
+  const h = env0
+  h.deps.host = harness({
+    agents: (call) => {
+      if (call === 3) writeFileSync(chatTranscript, saved)
+      if (call <= 2) return only([CHAT])
+      if (call <= 4) return only([RUNNING])
+      return only([CHAT, RUNNING])
+    }
+  }).deps.host
+  const result = await performSwitch(h.deps, 'home')
+  assert.equal(result.ok, true)
+  assert.ok(existsSync(join(h.env.handoffDir, `${CHAT}.md`)))
+  assert.equal(result.opened, 2)
+  assert.deepEqual(result.failures, [])
+})
+
+test('a final session whose transcript never appears is reported, not dropped', async () => {
+  // [A] with no transcript, [B], [A, B]: A is in the final list but has no handoff.
+  const h = harness({ agents: (call) => (call <= 2 ? only([MISSING]) : call <= 4 ? only([RUNNING]) : only([MISSING, RUNNING])) })
+  const result = await performSwitch(h.deps, 'home')
+  assert.equal(result.ok, true)
+  assert.equal(result.opened, 1)
+  assert.equal(result.failures.length, 1)
+  assert.match(result.failures[0]!.reason, /找不到会话记录文件/)
+  assert.equal(result.failures[0]!.title, 'Lost one')
 })

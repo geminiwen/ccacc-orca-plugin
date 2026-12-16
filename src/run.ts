@@ -11,10 +11,15 @@ export interface RunResult {
 }
 
 export interface RunOptions {
-  timeoutMs?: number
+  /**
+   * How long a read-only command may run before its whole process group is stopped (default 60 s).
+   * `null`: no limit, never killed. `ccacc use` runs this way: it is a Bash script with
+   * subshells, and stopping it midway could leave the login half switched.
+   */
+  timeoutMs?: number | null
   /** Called with the child's pid as soon as it starts. */
   onSpawn?: (pid: number) => void
-  /** After a timeout's SIGTERM, how long to wait before SIGKILL. Default 10 s. */
+  /** After a timeout's SIGTERM to the process group, how long to wait before SIGKILL. Default 10 s. */
   killGraceMs?: number
 }
 
@@ -45,39 +50,54 @@ export function expandHome(path: string, home: string = homedir()): string {
 }
 
 export const runProcess: Runner = (command, args, options = {}) => {
-  const timeoutMs = options.timeoutMs ?? 60_000
+  const timeoutMs = options.timeoutMs === undefined ? 60_000 : options.timeoutMs
   return new Promise<RunResult>((resolve) => {
     let stdout = ''
     let stderr = ''
     let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let killTimer: ReturnType<typeof setTimeout> | undefined
     const finish = (result: RunResult): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      clearTimeout(killTimer)
       resolve(result)
     }
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv() })
+      // A command that may be stopped gets its own process group, so the stop reaches its
+      // children too (a Bash script's subshells), not only the script itself.
+      child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(), detached: timeoutMs !== null })
     } catch (error) {
       resolve({ code: null, stdout, stderr, failure: `无法运行 ${command}：${(error as Error).message}` })
       return
     }
-    if (child.pid !== undefined) options.onSpawn?.(child.pid)
-    // On timeout: SIGTERM, then SIGKILL after a grace period, and resolve only once the child has
-    // exited, so nothing waiting on this (the switch lock) is let go while it still runs.
+    const pid = child.pid
+    if (pid !== undefined) options.onSpawn?.(pid)
     let timedOut = false
-    let killTimer: ReturnType<typeof setTimeout> | undefined
-    const timeoutFailure = () => `${command} 超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒没有结束，已被停止`
-    const timer = setTimeout(() => {
-      timedOut = true
-      child.kill('SIGTERM')
-      killTimer = setTimeout(() => child.kill('SIGKILL'), options.killGraceMs ?? 10_000)
-    }, timeoutMs)
+    const timeoutFailure = () => `${command} 超过 ${Math.max(1, Math.round((timeoutMs ?? 0) / 1000))} 秒没有结束，已被停止`
+    const killGroup = (signal: NodeJS.Signals) => {
+      try {
+        if (pid !== undefined) process.kill(-pid, signal)
+      } catch {
+        // the group is already gone
+      }
+    }
+    if (timeoutMs !== null) {
+      timer = setTimeout(() => {
+        timedOut = true
+        killGroup('SIGTERM')
+        killTimer = setTimeout(() => killGroup('SIGKILL'), options.killGraceMs ?? 10_000)
+      }, timeoutMs)
+    }
     child.on('exit', (code) => {
-      if (killTimer) clearTimeout(killTimer)
-      // Its output pipes may stay open in a grandchild; the child itself is gone, which is what counts.
-      if (timedOut) finish({ code, stdout, stderr, failure: timeoutFailure() })
+      // After a stop, end once the command itself is gone; output pipes may linger in a grandchild.
+      if (timedOut) {
+        // Whatever of the group survived SIGTERM goes too.
+        killGroup('SIGKILL')
+        finish({ code, stdout, stderr, failure: timeoutFailure() })
+      }
     })
     child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
       if (stdout.length < MAX_OUTPUT) stdout += chunk

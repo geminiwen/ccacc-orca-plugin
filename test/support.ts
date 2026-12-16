@@ -162,11 +162,22 @@ echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_new"},"pr
 }
 
 /** A fake ccacc that notes the SIGTERM it gets, ignores it, and keeps running. */
-export function stubbornScript(dir: string): { path: string; marker: string } {
+export function stubbornScript(dir: string): { path: string; marker: string; subshellPidFile: string } {
   const marker = join(dir, 'term.log')
+  const subshellPidFile = join(dir, 'subshell.pid')
   const path = join(dir, 'stubborn')
-  // `ready` once the trap is set: a SIGTERM before that would still end bash.
-  writeFileSync(path, `#!/bin/bash\ntrap 'echo term >> "${marker}"' TERM\necho ready > "${marker}.ready"\nwhile true; do sleep 0.05; done\n`)
+  // Like ccacc: a Bash script with a subshell. Both ignore SIGTERM; the script notes it.
+  writeFileSync(
+    path,
+    [
+      '#!/bin/bash',
+      `trap 'echo term >> "${marker}"' TERM`,
+      `( trap '' TERM; while true; do sleep 0.05; done ) &`,
+      `echo $! > "${subshellPidFile}"`,
+      'while true; do sleep 0.05; done',
+      ''
+    ].join('\n')
+  )
   chmodSync(path, 0o755)
-  return { path, marker }
+  return { path, marker, subshellPidFile }
 }

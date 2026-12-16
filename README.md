@@ -34,9 +34,11 @@ Pressing **确认切换** runs these steps in order:
    (`agents.list`), and keeps the Claude sessions that have a session id. Each one is a running
    terminal pane, a sleeping terminal pane or an Orca chat tab (see "How sessions are classified").
    SSH and paired-host workspaces are skipped: ccacc only acts on this Mac. After the handoff files
-   are written, the plugin lists the sessions once more, ids only, right before ccacc runs. If a
-   new session showed up, it writes that handoff and checks again (at most three checks); if new
-   sessions keep appearing it refuses the switch. A session that is gone by the last check is not
+   are written, the plugin lists the sessions once more, ids only, right before ccacc runs. Every
+   session in that list must have a handoff file: one without (new since the last look, or whose
+   transcript was missing or unwritable) gets one more try, and the list is checked again (at most
+   three checks). If new sessions keep appearing it refuses the switch. A session in the final list
+   that still has no handoff is listed as not handed over; one that is gone by then is not
    relaunched.
 2. **Handoff files.** For each session it reads the transcript
    `~/.claude/projects/*/<sessionId>.jsonl` and writes a sanitized markdown copy to
@@ -44,9 +46,11 @@ Pressing **确认切换** runs these steps in order:
    switch, because the switch moves the old account's Claude history into its backup.
 3. **Switch.** It runs `ccacc use <name> --close-claude`, which closes every `claude` process,
    swaps the login and moves the history. If that fails, the panel and a notification show the
-   error and nothing is opened or closed. A switch always runs to the end once started. If ccacc
-   runs longer than 5 minutes it gets SIGTERM, then SIGKILL 10 seconds later; the switch ends, and
-   the lock is released, only once the ccacc process has exited.
+   error and nothing is opened or closed. A switch always runs to the end once started: the plugin
+   never stops `ccacc use`, however long it takes, because stopping it midway could leave the login
+   half switched. The panel shows the switch as running and keeps the lock until ccacc exits on its
+   own, then reports the result. Only read-only commands (`ccacc list --json`, the `orca` CLI calls)
+   have a time limit; past it their whole process group gets SIGTERM, then SIGKILL 10 seconds later.
 4. **New sessions.** For every handoff it starts a new Claude session in the same workspace, on
    the same kind of surface (a terminal for terminal panes, a chat for chat tabs), whose first
    prompt is: `Read /tmp/ccacc-handoff/<sessionId>.md — it is the previous context of the work in
@@ -156,6 +160,9 @@ and `NO_COLOR=1`, and no stdin.
   moment between them is closed without a handoff.
 - If two Orca workers find the same stale lock at the same instant, both may clear it and both may
   start a switch.
+- ccacc's backup is matched to the live login by email only. A backup with the same email but a
+  different account id or organization id still fills in a field the live login lacks.
+- A `ccacc use` that hangs keeps the switch running and the lock held until it is ended by hand.
 - The lock counts as held while any process id it records is alive. If the system gives a recorded
   id to an unrelated process after the switch's own process ended, the lock stays held until that
   process exits; delete `/tmp/ccacc-handoff.lock` by hand to clear it.
