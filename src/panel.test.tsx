@@ -73,7 +73,7 @@ test('lists accounts as "name · plan" with the active one marked, and picks a n
   const options = select.props.options as { value: string; label: string }[]
   assert.deepEqual(
     options.map((o) => o.label),
-    ['work · Max (当前)', 'home · 未知套餐']
+    ['● work · Max (当前)', 'home · 未知套餐']
   )
   assert.equal(panel.valueOf({ label: '账号' }), 'home')
   const details = detailsOf(panel)

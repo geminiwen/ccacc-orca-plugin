@@ -7,7 +7,7 @@ over to a new session under the new account.
 ## What it does
 
 The panel ("ccacc 账号切换") shows a picker with every account `ccacc` has saved, labelled
-`<name> · <plan>` (the logged-in one ends in `(当前)`), a **确认切换** button and a refresh button.
+`<name> · <plan>` (the logged-in one starts with `●` and ends in `(当前)`), a **确认切换** button and a refresh button.
 Under it you see the selected account's email, when its weekly limit resets and when its login
 expires, and a warning that switching closes every running Claude process on this Mac, including
 ones outside Orca. The button is disabled while a switch runs and when the current account is

@@ -38,7 +38,7 @@ const confirmedFor = atom<string | null>(null)
 const focusError = atom<string | null>(null)
 
 export function optionLabel(account: Account): string {
-  return `${account.name} · ${account.plan ?? '未知套餐'}${account.active ? ' (当前)' : ''}`
+  return `${account.active ? '● ' : ''}${account.name} · ${account.plan ?? '未知套餐'}${account.active ? ' (当前)' : ''}`
 }
 
 const pad = (n: number): string => String(n).padStart(2, '0')
