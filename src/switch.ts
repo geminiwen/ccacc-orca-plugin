@@ -40,6 +40,13 @@ export interface SnapshotSession {
   terminalId: string | null
   surface: Surface
   transcriptPath: string
+  /** The transcript's last top-level entrypoint, when it could be read. */
+  entrypoint: string | null
+  /**
+   * The terminal the session was in when its transcript was found. A pane is closed only if the
+   * final listing still shows the session there: a handle it has left may run something else now.
+   */
+  terminalAtHandoff?: string | null
 }
 
 export interface ListedAccounts {
@@ -233,6 +240,31 @@ export async function listLocalAgents(deps: Pick<SwitchDeps, 'host'>): Promise<L
   return { rows: rowsByWorkspace, claudeIds }
 }
 
+/**
+ * A session as the final listing shows it: its terminal, surface and workspace come from that
+ * listing's rows (a live pane first, like buildSessions); its transcript from the earlier build.
+ */
+export function sessionInListing(listing: LocalAgents, known: SnapshotSession): SnapshotSession | null {
+  for (const live of [true, false]) {
+    for (const { workspace, agents } of listing.rows) {
+      for (const agent of agents) {
+        if (agent.agent !== 'claude' || agent.sessionId !== known.sessionId || Boolean(agent.terminalId) !== live) continue
+        return {
+          ...known,
+          title: agent.title?.trim() || 'Claude',
+          workspaceId: workspace.id,
+          workspaceName: workspace.name,
+          worktreeSelector: worktreeSelector(workspace.id),
+          terminalId: agent.terminalId,
+          surface: classify(agent.terminalId, known.entrypoint),
+          terminalAtHandoff: known.terminalId
+        }
+      }
+    }
+  }
+  return null
+}
+
 /** A listed session that cannot be handed over, and why. */
 export interface SkippedSession {
   sessionId: string
@@ -287,7 +319,8 @@ export async function buildSessions(
         worktreeSelector: worktreeSelector(workspace.id),
         terminalId: agent.terminalId,
         surface: classify(agent.terminalId, entrypoint),
-        transcriptPath: transcripts[0]!
+        transcriptPath: transcripts[0]!,
+        entrypoint
       })
     }
   }
@@ -609,12 +642,16 @@ async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: num
   const finalIds = listing.claudeIds
   const ready: { session: SnapshotSession; path: string }[] = []
   // Every listed session with a transcript, handed over or not: their old panes are settled in step 5.
-  const finalSessions = [...finalIds].flatMap((id) => {
-    const session = knownSessions.get(id)
-    return session ? [session] : []
-  })
+  // Terminal, surface and workspace come from the final listing, not from the round that found it.
+  const finalById = new Map<string, SnapshotSession>()
   for (const id of finalIds) {
-    const session = knownSessions.get(id)
+    const known = knownSessions.get(id)
+    const session = known ? sessionInListing(listing, known) : null
+    if (session) finalById.set(id, session)
+  }
+  const finalSessions = [...finalById.values()]
+  for (const id of finalIds) {
+    const session = finalById.get(id) ?? knownSessions.get(id)
     const path = written.get(id)
     if (session && path) {
       ready.push({ session, path })
@@ -681,7 +718,12 @@ async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: num
   // 5. Close the old running panes whose work moved on; leave sleeping panes and chats alone.
   for (const session of finalSessions) {
     const note = { title: session.title, workspace: session.workspaceName }
-    if (session.surface === 'running-pane' && session.terminalId && launched.includes(session)) {
+    // Every final session carries terminalAtHandoff; null there (a sleeping pane then) counts too.
+    const moved = session.terminalAtHandoff !== undefined && session.terminalAtHandoff !== session.terminalId
+    if (session.surface === 'running-pane' && moved) {
+      // Its old handle may run something else by now, and the new one was never checked.
+      leftOpen.push({ ...note, reason: '切换前这个会话换了终端，为免关错没有关它，请确认后手动关闭' })
+    } else if (session.surface === 'running-pane' && session.terminalId && launched.includes(session)) {
       const closed = await runOrca(deps, ['terminal', 'close', '--terminal', session.terminalId])
       if (!closed.ok) leftOpen.push({ ...note, reason: `旧终端没关掉：${closed.reason}` })
     } else if (session.surface === 'chat') {

@@ -61,7 +61,11 @@ Pressing **确认切换** runs these steps in order:
 5. **Cleanup.** Old running terminal panes whose new session got its prompt are closed. Sleeping
    panes and old chat tabs are left alone (touching them would wake them) and listed in the result
    for you to close. A sleeping pane cannot resume after the switch, because its transcript moved
-   with the old account, so close it rather than waking it.
+   with the old account, so close it rather than waking it. Which terminal, workspace and surface a
+   session has comes from the last session check before the switch. A pane is closed only if that
+   check still shows the session in the terminal it was in when its transcript was read; a session
+   that moved to another terminal (or woke up in one) meanwhile keeps every pane open and is listed
+   for you to close, because its old terminal handle may run something else by then.
 6. **Result.** The worker keeps the switch state in its storage, so a panel opened later, or after
    the worker restarted, shows it; a switch whose worker stopped midway is shown as interrupted
    instead of leaving the panel busy. A notification and the panel show the account switched to, how many new sessions

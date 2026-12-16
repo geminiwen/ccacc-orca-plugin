@@ -527,3 +527,52 @@ test('a final session whose transcript never appears is reported, not dropped', 
   assert.match(result.failures[0]!.reason, /找不到会话记录文件/)
   assert.equal(result.failures[0]!.title, 'Lost one')
 })
+
+test('a session that moved to another terminal before the kill is launched from the final listing and its pane is not closed', async () => {
+  const row = (sessionId: string, terminalId: string | null, title: string) => ({
+    terminalId,
+    title,
+    agent: 'claude',
+    state: 'working',
+    stateStartedAt: 1,
+    sessionId
+  })
+  const table = (one: unknown[], two: unknown[]) => ({
+    ...AGENTS,
+    'repo1::/fake/wt-one': { agents: one },
+    'identity:fake-two': { agents: two }
+  })
+  // Listings (two agents.list calls each): [A@term_1], [B@term_2], then [B@term_2, A@term_new].
+  const A = RUNNING
+  const B = SLEEPING
+  const h = harness({
+    agents: (call) =>
+      call <= 2
+        ? table([row(A, 'term_1', 'A')], [])
+        : call <= 4
+          ? table([row(B, 'term_2', 'B')], [])
+          : table([row(B, 'term_2', 'B')], [row(A, 'term_new', 'A moved')])
+  })
+  const result = await performSwitch(h.deps, 'home')
+  assert.equal(result.ok, true)
+  assert.equal(result.opened, 2)
+  const closes = h.events.filter((e) => e.startsWith('orca terminal close'))
+  assert.deepEqual(closes, ['orca terminal close term_2'])
+  const moved = result.leftOpen.find((note) => note.title === 'A moved')
+  assert.ok(moved, JSON.stringify(result.leftOpen))
+  assert.match(moved.reason, /换了终端/)
+  // Launched in the workspace the final listing shows it in.
+  assert.ok(h.launches.some((args) => args.includes('identity:fake-two') && args.includes(handoffPrompt(join(h.env.handoffDir, `${A}.md`)))))
+})
+
+test('a session that woke up in a terminal before the kill does not get that terminal closed', async () => {
+  const sleeping = { terminalId: null, title: 'Was asleep', agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: RUNNING }
+  const awake = { ...sleeping, terminalId: 'term_woke' }
+  const table = (agent: unknown) => ({ ...AGENTS, 'repo1::/fake/wt-one': { agents: [agent] }, 'identity:fake-two': { agents: [] } })
+  // RUNNING's transcript says cli, so asleep it is a sleeping pane and awake a running one.
+  const h = harness({ agents: (call) => (call <= 2 ? table(sleeping) : table(awake)) })
+  const result = await performSwitch(h.deps, 'home')
+  assert.equal(result.ok, true)
+  assert.ok(!h.events.some((e) => e.startsWith('orca terminal close')))
+  assert.match(result.leftOpen.find((note) => note.title === 'Was asleep')?.reason ?? '', /换了终端/)
+})
