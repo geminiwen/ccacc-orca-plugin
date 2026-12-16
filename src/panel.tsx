@@ -230,12 +230,20 @@ export function clip(text: string, max: number): string {
   return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text
 }
 
-/** One working agent as labelled rows: 项目 / 工作区 / 任务, plus 状态 when it waits for approval. */
+/**
+ * One working agent as labelled rows: 项目 / 工作区 / 任务, or Bot / 任务 for a bot's chat, plus
+ * 状态 when it waits for approval.
+ */
 export function agentItems(agent: WorkingAgent): { label: string; value: string; tone?: 'warning' }[] {
+  const where = agent.bot
+    ? [{ label: 'Bot', value: clip(agent.workspace, 24) }]
+    : [
+        { label: '项目', value: agent.project ?? '—' },
+        { label: '工作区', value: clip(agent.workspace, 24) }
+      ]
   return [
-    { label: '项目', value: agent.project ?? '—' },
-    { label: '工作区', value: clip(agent.workspace, 24) },
-    { label: '任务', value: agent.title },
+    ...where,
+    ...(agent.title ? [{ label: '任务', value: agent.title }] : []),
     ...(agent.state === 'blocked' ? [{ label: '状态', value: '等待确认', tone: 'warning' as const }] : [])
   ]
 }

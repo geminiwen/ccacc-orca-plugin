@@ -38,7 +38,10 @@ export interface SwitchResult {
  * switch would interrupt it. `terminalId` is null for an Orca chat tab.
  */
 export interface WorkingAgent {
+  /** Empty for a bot's chat with no title. */
   title: string
+  /** Runs in an Orca bot's chat: `workspace` is then the bot's name. */
+  bot: boolean
   /** The Orca project (repository or folder) the workspace belongs to; null when Orca names none. */
   project: string | null
   workspace: string

@@ -23,8 +23,13 @@ A switch closes every Claude process, so a Claude agent in the middle of a turn 
 The panel lists the Claude agents in local workspaces whose state is `working` or `blocked` (waiting
 for you to approve something) in a warning "有 N 个 Claude 正在工作". Each agent is a small card of
 labelled rows, the same style as the account details: 项目 (the Orca project, `—` for a workspace
-with none), 工作区 (cut to 24 characters), 任务 (the agent's title), and 状态 等待确认 only when it waits
-for approval; under it a **查看** button. 查看 focuses that agent's terminal pane
+with none), 工作区 (cut to 24 characters), 任务 (the agent's title: a terminal pane's title, or for an
+Orca chat tab, which has no terminal, its title in Agent Session History, the start of its first
+message; "Claude" when neither is there), and 状态 等待确认 only when it waits
+for approval; under it a **查看** button. A Claude chat run by an Orca bot is listed too: its card
+says **Bot** with the bot's name in place of 项目 / 工作区, and leaves out 任务 when the chat has no
+title. The plugin knows a bot by its home: a folder workspace directly under `~/.orca/bots`, where
+Orca keeps every bot. 查看 focuses that agent's terminal pane
 (`terminal.focus`); an Orca chat tab has no terminal, so it opens the chat's workspace instead
 (`workspace.open`). Agents that are `waiting` or `done` are between turns and are not listed.
 
@@ -126,7 +131,8 @@ or install it from Git with `orca plugin install https://github.com/geminiwen/cc
 
 The plugin asks for: running its own Node worker, `workspace:read` (list workspaces),
 `workspace:write` (the 查看 button: focus an agent's terminal pane or open its workspace),
-`agent:read` (list their agents and hear their status changes), `notifications:show`,
+`agent:read` (list their agents and hear their status changes), `history:read` (a chat tab's title
+from Agent Session History, read once per session), `notifications:show`,
 `settings:own` and `storage:own` (the switch state).
 
 ### Settings

@@ -181,8 +181,8 @@ test('empty and error states', async () => {
   assert.ok(panel.find(switchButton))
 })
 
-const PANE: WorkingAgent = { title: 'Fix login', project: 'ccacc', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' }
-const CHAT: WorkingAgent = { title: 'Docs chat', project: null, workspace: 'wt-two-with-a-really-long-worktree-name', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
+const PANE: WorkingAgent = { title: 'Fix login', bot: false, project: 'ccacc', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' }
+const CHAT: WorkingAgent = { title: 'Docs chat', bot: false, project: null, workspace: 'wt-two-with-a-really-long-worktree-name', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
 
 test('lists the Claude agents that are working, each with a 查看 button', async () => {
   panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents: [PANE, CHAT], unchecked: [] }) }) })
@@ -198,6 +198,17 @@ test('lists the Claude agents that are working, each with a 查看 button', asyn
   assert.ok(panel.find(switchButton))
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
+})
+
+test('a bot at work is a Bot card, with its task only when the chat has a title', async () => {
+  const bot: WorkingAgent = { title: '', bot: true, project: null, workspace: 'CG 温', workspaceId: 'folder:589053c1', terminalId: null, state: 'working' }
+  const asked: WorkingAgent = { ...bot, title: '整理周报', state: 'blocked' }
+  panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents: [bot, asked], unchecked: [] }) }) })
+  assert.ok(callouts(panel).includes('有 2 个 Claude 正在工作'))
+  assert.deepEqual(
+    keyValues(panel).filter((kv) => 'Bot' in kv),
+    [{ Bot: 'CG 温' }, { Bot: 'CG 温', 任务: '整理周报', 状态: '等待确认' }]
+  )
 })
 
 test('no list when no Claude is working', async () => {

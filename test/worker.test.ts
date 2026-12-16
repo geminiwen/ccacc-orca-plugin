@@ -92,8 +92,8 @@ test('lists local Claude agents that are working or blocked, not codex, waiting,
   const { agents, unchecked } = await worker.request('ccacc.working')
   assert.deepEqual(unchecked, [])
   assert.deepEqual(agents, [
-    { title: 'Fix login', project: 'ccacc', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' },
-    { title: 'Chat about docs', project: null, workspace: 'wt-two', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
+    { title: 'Fix login', bot: false, project: 'ccacc', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' },
+    { title: 'Chat about docs', bot: false, project: null, workspace: 'wt-two', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
   ])
   await worker.deactivate()
 })

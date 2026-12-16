@@ -62,6 +62,9 @@
       "kind": "agent:read"
     },
     {
+      "kind": "history:read"
+    },
+    {
       "kind": "notifications:show"
     },
     {
