@@ -77,8 +77,8 @@ Sessions are not resumed: after the switch the old account's history is gone fro
 ## Requirements
 
 - Orca 1.4.300 or newer (host API 1.7+).
-- ccacc newer than 1.3.2: the plugin needs `ccacc list --json` and
-  `ccacc use <name> --close-claude`, which the next ccacc release adds. With an older ccacc the panel shows "ccacc list --json 的输出不是 JSON".
+- ccacc 1.3.3 or newer: the plugin needs `ccacc list --json` and
+  `ccacc use <name> --close-claude`, added in ccacc 1.3.3. With an older ccacc the panel shows "ccacc list --json 的输出不是 JSON".
 - macOS. The plugin starts `ccacc` and Orca's own `orca` command line as child processes.
 
 ## Install
