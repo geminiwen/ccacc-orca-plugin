@@ -1,0 +1,115 @@
+import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import * as panelModule from './panel'
+import type { ListAnswer, SwitchResult } from './protocol.ts'
+
+const LIST: ListAnswer = {
+  ok: true,
+  active: 'work',
+  busy: false,
+  accounts: [
+    { name: 'work', email: 'old@example.test', plan: 'Max', weeklyResetAt: 1797000000, loginExpiresAt: 1798000000, active: true },
+    { name: 'home', email: 'new@example.test', plan: null, weeklyResetAt: 1797100000, loginExpiresAt: null, active: false }
+  ]
+}
+
+const DONE: SwitchResult = {
+  ok: true,
+  account: 'home',
+  opened: 2,
+  failures: [{ title: 'Lost one', workspace: 'wt-two', reason: '找不到会话记录文件' }],
+  leftOpen: [{ title: 'Chat about docs', workspace: 'wt-two', reason: '旧的聊天标签页' }],
+  finishedAt: 1
+}
+
+let panel: TestPanel | undefined
+afterEach(() => panel?.unmount())
+
+function host(list: ListAnswer | (() => ListAnswer), extra: Record<string, unknown> = {}) {
+  return mockHost({
+    requests: {
+      'ccacc.list': typeof list === 'function' ? list : () => list,
+      'ccacc.lastResult': () => null,
+      'ccacc.switch': () => ({ started: true }),
+      ...extra
+    }
+  })
+}
+
+const switchButton = { role: 'button', text: '确认切换' } as const
+
+test('lists accounts as "name · plan" with the active one marked, and picks a non-active one', async () => {
+  panel = await mount(panelModule, { host: host(LIST) })
+  const select = panel.find({ label: '账号' })
+  assert.ok(select)
+  const options = select.props.options as { value: string; label: string }[]
+  assert.deepEqual(
+    options.map((o) => o.label),
+    ['work · Max (当前)', 'home · 未知套餐']
+  )
+  assert.equal(panel.valueOf({ label: '账号' }), 'home')
+  assert.ok(panel.find({ text: '邮箱：new@example.test' }))
+  assert.ok(panel.find({ text: /登录过期：\s*未知/ }))
+  assert.ok(panel.find({ text: /关闭这台 Mac 上所有正在运行的 Claude 进程/ }))
+  assert.equal(panel.find(switchButton)?.disabled, false)
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('the button is disabled when the active account is selected', async () => {
+  panel = await mount(panelModule, { host: host(LIST) })
+  await panel.select({ label: '账号' }, 'work')
+  assert.equal(panel.find(switchButton)?.disabled, true)
+  assert.ok(panel.find({ text: '邮箱：old@example.test' }))
+})
+
+test('busy while switching, then shows the result', async () => {
+  const h = host(LIST)
+  panel = await mount(panelModule, { host: h })
+  await panel.press(switchButton)
+  assert.equal(panel.find(switchButton)?.disabled, true)
+  assert.equal(panel.find({ label: '账号' })?.disabled, true)
+  await panel.post('ccacc.switch.progress', { step: '打开新会话：Fix login' })
+  assert.ok(panel.find({ label: '打开新会话：Fix login' }))
+
+  await panel.post('ccacc.switch.finished', DONE)
+  assert.ok(panel.find({ text: /已切换到 home/ }))
+  assert.ok(panel.find({ text: /Lost one（wt-two）：找不到会话记录文件/ }))
+  assert.ok(panel.find({ text: /Chat about docs（wt-two）：旧的聊天标签页/ }))
+  assert.equal(panel.find(switchButton)?.disabled, false)
+})
+
+test('the worker saying busy (a switch already running) disables the button', async () => {
+  panel = await mount(panelModule, { host: host({ ...LIST, busy: true }) })
+  assert.equal(panel.find(switchButton)?.disabled, true)
+})
+
+test('a refused start is shown and the button comes back', async () => {
+  panel = await mount(panelModule, {
+    host: host(LIST, { 'ccacc.switch': () => ({ started: false, reason: '已经有一次切换在进行' }) })
+  })
+  await panel.press(switchButton)
+  assert.ok(panel.find({ text: /已经有一次切换在进行/ }))
+  assert.equal(panel.find(switchButton)?.disabled, false)
+})
+
+test('a failed switch shows the ccacc error', async () => {
+  panel = await mount(panelModule, { host: host(LIST) })
+  await panel.post('ccacc.switch.finished', { ...DONE, ok: false, error: 'ccacc use 失败：boom', opened: 0 })
+  assert.ok(panel.find({ text: /切换失败/ }))
+  assert.ok(panel.find({ text: /ccacc use 失败：boom/ }))
+})
+
+test('empty and error states', async () => {
+  panel = await mount(panelModule, { host: host({ ok: true, active: null, accounts: [], busy: false }) })
+  assert.ok(panel.find({ label: 'ccacc 里还没有保存的账号' }))
+  await panel.unmount()
+
+  let calls = 0
+  panel = await mount(panelModule, {
+    host: host(() => (++calls === 1 ? { ok: false, error: 'ccacc list 失败：not found', busy: false } : LIST))
+  })
+  assert.ok(panel.find({ text: /ccacc list 失败：not found/ }))
+  await panel.press({ role: 'button', text: '重试' })
+  assert.ok(panel.find(switchButton))
+})

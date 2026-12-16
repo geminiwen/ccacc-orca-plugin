@@ -1,3 +1,139 @@
 # ccacc-orca-plugin
 
-Orca plugin for switching Claude Code accounts saved by [ccacc](https://github.com/geminiwen/ccacc) and resuming open Claude sessions under the new account.
+An [Orca](https://github.com/stablyai/orca) sidebar panel for switching the Claude Code login
+saved by [ccacc](https://github.com/geminiwen/ccacc), with each open Claude conversation handed
+over to a new session under the new account.
+
+## What it does
+
+The panel ("ccacc 账号切换") shows a picker with every account `ccacc` has saved, labelled
+`<name> · <plan>` (the logged-in one ends in `(当前)`), a **确认切换** button and a refresh button.
+Under it you see the selected account's email, when its weekly limit resets and when its login
+expires, and a warning that switching closes every running Claude process on this Mac, including
+ones outside Orca. The button is disabled while a switch runs and when the current account is
+selected.
+
+Pressing **确认切换** runs these steps in order:
+
+1. **Snapshot.** The plugin lists every local workspace (`workspace.list`) and its agents
+   (`agents.list`), and keeps the Claude sessions that have a session id. Each one is a running
+   terminal pane, a sleeping terminal pane or an Orca chat tab (see "How sessions are classified").
+   SSH and paired-host workspaces are skipped: ccacc only acts on this Mac.
+2. **Handoff files.** For each session it reads the transcript
+   `~/.claude/projects/*/<sessionId>.jsonl` and writes a sanitized markdown copy to
+   `/tmp/ccacc-handoff/<sessionId>.md` (folder mode 700, file mode 600). This happens before the
+   switch, because the switch moves the old account's Claude history into its backup.
+3. **Switch.** It runs `ccacc use <name> --close-claude`, which closes every `claude` process,
+   swaps the login and moves the history. If that fails, the panel and a notification show the
+   error and nothing is opened or closed. A switch always runs to the end once started.
+4. **New sessions.** For every handoff it starts a new Claude session in the same workspace, on
+   the same kind of surface (a terminal for terminal panes, a chat for chat tabs), whose first
+   prompt is: `Read /tmp/ccacc-handoff/<sessionId>.md — it is the previous context of the work in
+   this worktree — then continue from where it left off.`
+5. **Cleanup.** Old running terminal panes whose new session opened are closed. Sleeping panes and
+   old chat tabs are left alone (touching them would wake them) and listed in the result for you to
+   close.
+6. **Result.** A notification and the panel show the account switched to, how many new sessions
+   opened, the sessions that could not be handed over (with the reason) and the old tabs to close.
+
+Sessions are not resumed: after the switch the old account's history is gone from
+`~/.claude/projects`, and resuming would show the old account's identity to the new one.
+
+## Requirements
+
+- Orca 1.4.300 or newer (host API 1.7+).
+- ccacc newer than 1.3.2: the plugin needs `ccacc list --json` and
+  `ccacc use <name> --close-claude`, which the next ccacc release adds. With an older ccacc the panel shows "ccacc list --json 的输出不是 JSON".
+- macOS. The plugin starts `ccacc` and Orca's own `orca` command line as child processes.
+
+## Install
+
+From a clone of this repository:
+
+```sh
+orca plugin dev load /path/to/ccacc-orca-plugin --json   # prints the access to approve
+orca plugin dev load /path/to/ccacc-orca-plugin --approve <fingerprint> --json
+orca plugin open local.ccacc-switcher --panel ccacc-switcher
+```
+
+or install it from Git with `orca plugin install https://github.com/geminiwen/ccacc-orca-plugin`.
+
+The plugin asks for: running its own Node worker, `workspace:read` (list workspaces),
+`agent:read` (list their agents), `notifications:show` and `settings:own`.
+
+### Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| ccacc 路径 (`ccaccPath`) | `~/.local/bin/ccacc` | Where ccacc is. |
+| orca 命令行路径 (`orcaPath`) | empty | The `orca` CLI used to open sessions and close panes; empty means the CLI inside the Orca app running the plugin. |
+| 交接文件目录 (`handoffDir`) | `/tmp/ccacc-handoff` | Where handoff files go. |
+
+Child processes get `PATH=~/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`
+and `NO_COLOR=1`, and no stdin.
+
+## How sessions are classified
+
+- `agents.list` gives each agent's `terminalId` (the `term_…` handle) and Claude's own `sessionId`.
+  A row with a `terminalId` is a **running terminal pane**. Rows without one are either a sleeping
+  pane or a chat tab: Orca's plugin projection sets `terminalId` to null whenever no live terminal
+  matches the pane.
+- To tell those two apart the plugin reads the transcript's `entrypoint`. Orca starts its native
+  Claude chats with `CLAUDE_CODE_ENTRYPOINT=orca` (Orca source
+  `src/shared/agent-launch/startup/claude-chat-entrypoint.ts`), which Claude Code records on every
+  transcript line; terminal panes run the plain CLI and record `cli`. So `orca` means **chat tab**,
+  anything else means **sleeping terminal pane**.
+- New sessions are started with `orca agent launch --agent claude --worktree <selector>
+  --surface chat|terminal --prompt <text> --json`. The worker host's `agent.launch` always opens a
+  terminal (it passes `surface: 'terminal'`), so it cannot reopen a chat; the CLI's `--surface`
+  can. Old panes are closed with `orca terminal close --terminal <handle>`, because the worker
+  host's `terminal.close` only reaches the focused workspace and terminals the plugin opened.
+
+## The handoff file
+
+- It starts with `# previous context` and a short English note telling the new session that this is
+  the earlier conversation in this worktree and that it should continue the work.
+- It holds only conversation content: your prompts, Claude's replies, Claude's tool calls (name and
+  compact JSON input, up to 2 KB) and tool results (up to 2 KB each). Thinking blocks are skipped.
+  The output is built from an allowlist, so every other record type (session owner, API requests,
+  attachments, cost state, …) and every metadata field (session id, uuids, request ids, message ids,
+  version, entrypoint, cwd, …) never reaches it.
+- The old account's email, account id and organization id (from the transcript's session-owner
+  records, from `~/.claude.json` `oauthAccount` and from `ccacc list --json`) are replaced with
+  `[old-account-email]`, `[old-account-id]` and `[old-org-id]`, and the old session id with
+  `[old-session-id]`, ignoring case. This happens before anything is shortened, so a cut never
+  leaves part of one. Other UUIDs are kept.
+- Only the newest ~100 KB of conversation is kept, cut at a message boundary, with
+  `(earlier conversation omitted)` where it was cut.
+
+### Limits
+
+- The new session sees a summary-free transcript excerpt, not the old session's real state: open
+  todo lists, plan mode, background shells and subagent transcripts are not carried over.
+- Identifiers are matched as written. An email that a tool printed URL-encoded or split across
+  lines, or the old account's name typed in free text, is not replaced.
+- The handoff file name and the new session's first prompt contain the old session id.
+- Sessions whose transcript is missing or found twice, and sessions on SSH or paired hosts, are not
+  handed over; the result lists the local ones.
+- Orca only lists sessions it knows about. A Claude process started outside Orca is closed by the
+  switch without a handoff.
+- `/tmp` is cleared on reboot, so handoff files do not outlive the next restart.
+
+## Privacy
+
+Handoff files are written only to this Mac, readable only by your user, and contain the
+conversation text of your own sessions. Nothing is sent anywhere by the plugin; the new Claude
+session reads the file like any other file in your workspace, so its content does go to the new
+account's Claude conversation.
+
+## Development
+
+```sh
+orca plugin test . --json
+orca plugin check . --json
+orca plugin validate . --json
+```
+
+`test/` drives the switch with fake `ccacc` and `orca` scripts; no test runs the real ccacc.
+With Orca 1.4.311 the CLI's Bun runtime looks for its plugin files under the build machine's path;
+prefix these commands with `ORCA_DISABLE_BUN_AOT_RUNTIME=1` if they fail with `ENOENT … /Users/runner/…`.

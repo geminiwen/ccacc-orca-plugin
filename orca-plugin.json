@@ -1,0 +1,60 @@
+{
+  "manifestVersion": 2,
+  "id": "ccacc-switcher",
+  "name": "ccacc 账号切换",
+  "version": "0.1.0",
+  "description": "Switch the Claude Code login saved by ccacc from a sidebar panel, and hand each open Claude conversation over to a new session under the new account.",
+  "author": {
+    "name": "geminiwen"
+  },
+  "repository": "https://github.com/geminiwen/ccacc-orca-plugin",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "ccacc-switcher",
+        "title": "ccacc 账号切换",
+        "icon": "agent",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "ccaccPath",
+        "title": "ccacc 路径",
+        "description": "ccacc 可执行文件的位置，~ 表示主目录。",
+        "type": "string",
+        "default": "~/.local/bin/ccacc",
+        "placeholder": "~/.local/bin/ccacc"
+      },
+      {
+        "key": "orcaPath",
+        "title": "orca 命令行路径",
+        "description": "用来打开新会话、关闭旧终端。留空时用运行本插件的 Orca 自带的命令行。",
+        "type": "string",
+        "default": "",
+        "placeholder": "/Applications/Orca.app/Contents/Resources/bin/orca"
+      },
+      {
+        "key": "handoffDir",
+        "title": "交接文件目录",
+        "description": "切换前把每个会话整理成 markdown 放在这里，新会话从这里读。",
+        "type": "string",
+        "default": "/tmp/ccacc-handoff",
+        "placeholder": "/tmp/ccacc-handoff"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "notifications:show" },
+    { "kind": "settings:own" }
+  ]
+}
