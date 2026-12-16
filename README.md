@@ -21,8 +21,8 @@ ccacc's install page and the ccacc 路径 setting.
 
 A switch closes every Claude process, so a Claude agent in the middle of a turn would be cut off.
 The panel lists the Claude agents in local workspaces whose state is `working` or `blocked` (waiting
-for you to approve something) in a warning "有 N 个 Claude 正在工作": each row shows the title, the
-workspace and 正在工作 or 等待确认, with a **查看** button. 查看 focuses that agent's terminal pane
+for you to approve something) in a warning "有 N 个 Claude 正在工作": each row shows the title and the
+workspace (plus 等待确认 when it waits for approval), with a **查看** button. 查看 focuses that agent's terminal pane
 (`terminal.focus`); an Orca chat tab has no terminal, so it opens the chat's workspace instead
 (`workspace.open`). Agents that are `waiting` or `done` are between turns and are not listed.
 

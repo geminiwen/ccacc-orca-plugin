@@ -223,7 +223,6 @@ function NoteList({ notes }: { notes: SessionNote[] }) {
   )
 }
 
-const STATE_TEXT: Record<WorkingAgent['state'], string> = { working: '正在工作', blocked: '等待确认' }
 
 function WorkingView({ list, asking, error }: { list: WorkingList; asking: boolean; error: string | null }) {
   const { agents, unchecked } = list
@@ -237,7 +236,7 @@ function WorkingView({ list, asking, error }: { list: WorkingList; asking: boole
           <Row gap="sm" align="center">
             <Box grow>
               <Text size="xs" truncate>
-                {`${agent.title} · ${agent.workspace} · ${STATE_TEXT[agent.state]}`}
+                {`${agent.title} · ${agent.workspace}${agent.state === 'blocked' ? ' · 等待确认' : ''}`}
               </Text>
             </Box>
             <Button size="xs" variant="outline" onPress={() => focusAgent(agent)}>

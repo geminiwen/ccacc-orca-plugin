@@ -180,7 +180,7 @@ const CHAT: WorkingAgent = { title: 'Docs chat', workspace: 'wt-two', workspaceI
 test('lists the Claude agents that are working, each with a 查看 button', async () => {
   panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents: [PANE, CHAT], unchecked: [] }) }) })
   assert.ok(callouts(panel).includes('有 2 个 Claude 正在工作'))
-  assert.ok(panel.find({ text: 'Fix login · wt-one · 正在工作' }))
+  assert.ok(panel.find({ text: 'Fix login · wt-one' }))
   assert.ok(panel.find({ text: 'Docs chat · wt-two · 等待确认' }))
   assert.equal(panel.findAll({ role: 'button', text: '查看' }).length, 2)
   // Only shown before the first press.
@@ -240,7 +240,7 @@ test('confirm: with agents working, the first press only asks; 仍然切换 swit
   await panel.press(switchButton)
   assert.deepEqual(switches, [{ name: 'home' }])
   assert.ok(callouts(panel).includes('有 1 个 Claude 正在工作'))
-  assert.ok(panel.find({ text: 'Fix login · wt-one · 正在工作' }))
+  assert.ok(panel.find({ text: 'Fix login · wt-one' }))
   assert.ok(panel.find({ text: /再按一次「仍然切换」/ }))
   const again = panel.find({ role: 'button', text: '仍然切换' })
   assert.ok(again)
