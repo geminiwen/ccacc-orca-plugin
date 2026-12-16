@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import type { RunResult, Runner } from '../src/run.ts'
+import { runProcess, type RunResult, type Runner } from '../src/run.ts'
+import { pidAlive } from '../src/lock.ts'
 import { handoffPrompt, parseAccountList, performSwitch, type SwitchDeps } from '../src/switch.ts'
 import {
   AGENTS,
@@ -18,6 +19,7 @@ import {
   OLD_ORG_NAME,
   RUNNING,
   SLEEPING,
+  stubbornScript,
   WORKSPACES
 } from './support.ts'
 
@@ -163,7 +165,6 @@ test('handoff files are private and carry none of the old identifiers', async ()
     const secrets = [
       OLD_EMAIL,
       encodeURIComponent(OLD_EMAIL),
-      BACKUP_EMAIL,
       OLD_ACCOUNT,
       OLD_ACCOUNT.replace(/-/g, ''),
       OLD_ORG,
@@ -228,14 +229,25 @@ function assertRefused(events: readonly string[], env: { handoffDir: string }) {
   assert.ok(!existsSync(env.handoffDir), 'handoff written')
 }
 
-test('refuses before anything unless both the email and the account id of the login are known', async () => {
+test('refuses before anything unless the email, account id and org id of the login are known', async () => {
+  const other = {
+    oauthAccount: {
+      emailAddress: 'someone.else@example.test',
+      accountUuid: 'cccccccc-0000-4000-8000-0000000000cc',
+      organizationUuid: 'dddddddd-0000-4000-8000-0000000000dd'
+    }
+  }
   const cases: [Record<string, unknown>, Record<string, unknown> | null, RegExp][] = [
-    // email only (the account id could leak from tool results)
-    [{ oauthAccount: { emailAddress: OLD_EMAIL, organizationUuid: OLD_ORG } }, null, /读不到当前登录账号的账号 ID/],
-    // account id only
-    [{ oauthAccount: { accountUuid: OLD_ACCOUNT } }, null, /读不到当前登录账号的邮箱（/],
-    // nothing; names do not count
-    [{ oauthAccount: { displayName: 'someone' } }, { oauthAccount: { fullName: 'Someone Else' } }, /读不到当前登录账号的邮箱和账号 ID/]
+    // email only, no backup
+    [{ oauthAccount: { emailAddress: OLD_EMAIL } }, null, /读不到当前登录账号的账号 ID（accountUuid）、组织 ID（organizationUuid）（/],
+    // email and account id, no org id anywhere
+    [{ oauthAccount: { emailAddress: OLD_EMAIL, accountUuid: OLD_ACCOUNT } }, { oauthAccount: { emailAddress: OLD_EMAIL } }, /读不到当前登录账号的组织 ID/],
+    // account and org ids but no email: the backup cannot be matched, so it is not used
+    [{ oauthAccount: { accountUuid: OLD_ACCOUNT, organizationUuid: OLD_ORG } }, { oauthAccount: { emailAddress: OLD_EMAIL } }, /读不到当前登录账号的邮箱（/],
+    // a backup of another login is never mixed in
+    [{ oauthAccount: { emailAddress: OLD_EMAIL } }, other, /账号 ID（accountUuid）、组织 ID（organizationUuid）.*ccacc 的备份属于另一个邮箱，没有拿来补/],
+    // names do not count
+    [{ oauthAccount: { displayName: 'someone' } }, { oauthAccount: { fullName: 'Someone Else' } }, /读不到当前登录账号的邮箱、账号 ID（accountUuid）、组织 ID（organizationUuid）/]
   ]
   for (const [live, backup, error] of cases) {
     const h = harness()
@@ -251,16 +263,30 @@ test('refuses before anything unless both the email and the account id of the lo
   }
 })
 
-test('the ccacc backup alone is enough to identify the old login', async () => {
+test('the backup fills fields the live login lacks when its email matches, ignoring case', async () => {
   const h = harness()
-  writeFileSync(h.env.claudeJson, '{}')
+  writeFileSync(h.env.claudeJson, JSON.stringify({ oauthAccount: { emailAddress: OLD_EMAIL } }))
   const result = await performSwitch(h.deps, 'home')
   assert.equal(result.ok, true)
   const text = readFileSync(join(h.env.handoffDir, `${RUNNING}.md`), 'utf8')
-  assert.ok(!text.includes(BACKUP_EMAIL))
-  assert.ok(!text.includes(OLD_ACCOUNT))
-  // The org id comes from the transcript's session-owner record.
-  assert.ok(!text.includes(OLD_ORG))
+  for (const secret of [OLD_EMAIL, OLD_ACCOUNT, OLD_ACCOUNT.replace(/-/g, ''), OLD_ORG]) assert.ok(!text.includes(secret), `${secret} leaked`)
+  // Another login's email in the conversation is not the old account's: it stays.
+  assert.ok(text.includes(BACKUP_EMAIL))
+})
+
+test('the live login wins over the backup', async () => {
+  const { oldIdentity } = await import('../src/switch.ts')
+  const h = harness()
+  const backup = join(h.env.claudeDir, 'accounts', 'work.json')
+  writeFileSync(
+    backup,
+    JSON.stringify({
+      oauthAccount: { emailAddress: OLD_EMAIL, accountUuid: 'eeeeeeee-0000-4000-8000-0000000000ee', organizationUuid: 'ffffffff-0000-4000-8000-0000000000ff' }
+    })
+  )
+  const login = await oldIdentity(h.env.claudeJson, backup)
+  assert.deepEqual(login.identity, { emails: [OLD_EMAIL], accountIds: [OLD_ACCOUNT], orgIds: [OLD_ORG] })
+  assert.deepEqual(login.missing, [])
 })
 
 test('a session opened after the first snapshot gets a handoff before the kill', async () => {
@@ -397,4 +423,47 @@ test('the surface follows the last entrypoint in the transcript', async () => {
   assert.equal(transcriptEntrypoint('{"entrypoint":"orca"}\n{"entrypoint":"cli"}'), 'cli')
   assert.equal(transcriptEntrypoint('{"entrypoint":"cli"}\n{"x":1}\n{"entrypoint":"orca"}'), 'orca')
   assert.equal(transcriptEntrypoint('{"x":1}'), null)
+})
+
+test('a timed-out ccacc use is stopped and the lock is released only after it has exited', async () => {
+  const h = harness()
+  const lockPath = join(h.env.root, 'switch.lock')
+  const { path } = stubbornScript(h.env.root)
+  let ccaccPid = 0
+  let lockWhileWaiting: { pids: number[] } | null = null
+  const run = h.deps.run
+  h.deps.run = async (command, args, options) => {
+    if (command !== 'ccacc' || args[0] !== 'use') return run(command, args, options)
+    const pending = runProcess(path, args, {
+      ...options,
+      onSpawn: (pid) => {
+        ccaccPid = pid
+        options?.onSpawn?.(pid)
+      }
+    })
+    // Past the timeout, inside the grace period: the child ignores SIGTERM and still holds the lock.
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    lockWhileWaiting = JSON.parse(readFileSync(lockPath, 'utf8'))
+    assert.equal(pidAlive(ccaccPid), true)
+    return pending
+  }
+  h.deps.ccaccUseTimeoutMs = 1000
+  h.deps.killGraceMs = 800
+  const result = await performSwitch(h.deps, 'home')
+  assert.equal(result.ok, false)
+  assert.match(result.error ?? '', /ccacc use 失败：.*已被停止/)
+  assert.ok(lockWhileWaiting!.pids.includes(ccaccPid))
+  assert.equal(pidAlive(ccaccPid), false)
+  assert.ok(!existsSync(lockPath))
+  assert.ok(!h.events.some((e) => e.startsWith('orca agent')))
+})
+
+test('a session gone by the final check is not relaunched', async () => {
+  const gone = { ...AGENTS, 'identity:fake-two': { agents: [] } }
+  // The first listing (calls 1-2) has the chat; the final check (calls 3-4) does not.
+  const h = harness({ agents: (call) => (call <= 2 ? AGENTS : gone) })
+  const result = await performSwitch(h.deps, 'home')
+  assert.equal(result.ok, true)
+  assert.equal(result.opened, 2)
+  assert.ok(!h.events.includes('orca agent launch chat'))
 })

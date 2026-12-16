@@ -14,6 +14,8 @@ export interface RunOptions {
   timeoutMs?: number
   /** Called with the child's pid as soon as it starts. */
   onSpawn?: (pid: number) => void
+  /** After a timeout's SIGTERM, how long to wait before SIGKILL. Default 10 s. */
+  killGraceMs?: number
 }
 
 export type Runner = (command: string, args: readonly string[], options?: RunOptions) => Promise<RunResult>
@@ -62,10 +64,21 @@ export const runProcess: Runner = (command, args, options = {}) => {
       return
     }
     if (child.pid !== undefined) options.onSpawn?.(child.pid)
+    // On timeout: SIGTERM, then SIGKILL after a grace period, and resolve only once the child has
+    // exited, so nothing waiting on this (the switch lock) is let go while it still runs.
+    let timedOut = false
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    const timeoutFailure = () => `${command} 超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒没有结束，已被停止`
     const timer = setTimeout(() => {
+      timedOut = true
       child.kill('SIGTERM')
-      finish({ code: null, stdout, stderr, failure: `${command} 超过 ${Math.round(timeoutMs / 1000)} 秒没有结束` })
+      killTimer = setTimeout(() => child.kill('SIGKILL'), options.killGraceMs ?? 10_000)
     }, timeoutMs)
+    child.on('exit', (code) => {
+      if (killTimer) clearTimeout(killTimer)
+      // Its output pipes may stay open in a grandchild; the child itself is gone, which is what counts.
+      if (timedOut) finish({ code, stdout, stderr, failure: timeoutFailure() })
+    })
     child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
       if (stdout.length < MAX_OUTPUT) stdout += chunk
     })
@@ -73,7 +86,7 @@ export const runProcess: Runner = (command, args, options = {}) => {
       if (stderr.length < MAX_OUTPUT) stderr += chunk
     })
     child.on('error', (error) => finish({ code: null, stdout, stderr, failure: `无法运行 ${command}：${error.message}` }))
-    child.on('close', (code) => finish({ code, stdout, stderr }))
+    child.on('close', (code) => finish(timedOut ? { code, stdout, stderr, failure: timeoutFailure() } : { code, stdout, stderr }))
   })
 }
 

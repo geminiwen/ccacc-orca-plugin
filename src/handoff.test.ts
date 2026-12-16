@@ -271,3 +271,11 @@ test('the tool-result cap includes the cut note', () => {
   assert.ok(byteLength(multi) <= 2048)
   assert.equal(truncate('short', 2048), 'short')
 })
+
+test('an email is also scrubbed in its form-urlencoded spelling', () => {
+  const email = "o'brien+tag@example.test"
+  const redact = makeRedactor({ sessionId: SESSION, emails: [email], accountIds: [], orgIds: [] })
+  const form = new URLSearchParams({ q: email }).toString().slice(2)
+  assert.equal(form, 'o%27brien%2Btag%40example.test')
+  assert.equal(redact(`?q=${form}&x=${encodeURIComponent(email)} ${form.toLowerCase()}`), '?q=[old-account-email]&x=[old-account-email] [old-account-email]')
+})

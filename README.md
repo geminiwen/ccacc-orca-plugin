@@ -19,9 +19,11 @@ Pressing **确认切换** runs these steps in order:
    - another switch is still running, in this worker or in one Orca restarted since: a lock file
      beside the handoff folder (`/tmp/ccacc-handoff.lock`) records the worker's and the ccacc
      process's pids, and counts as held while either lives;
-   - the logged-in account's email or account id is unknown: both must be in `~/.claude.json`
-     `oauthAccount` or in ccacc's backup `~/.claude/accounts/<active>.json`. Without them the handoff
-     files could not be cleaned;
+   - the logged-in account's email, account id (`accountUuid`) or organization id
+     (`organizationUuid`) is unknown. They are read from `~/.claude.json` `oauthAccount`. ccacc's
+     backup `~/.claude/accounts/<active>.json` only fills a field the live login lacks, and only when
+     the backup's email is the live email (ignoring case); a backup of another email is never used.
+     Without all three the handoff files could not be cleaned. The error names what is missing;
    - Orca starts Claude under an Orca-managed account instead of the system default login
      (`orca account list --agent claude --json` names an active account), or that cannot be read.
      ccacc only swaps the system default login, so new sessions would not use the new account;
@@ -31,16 +33,20 @@ Pressing **确认切换** runs these steps in order:
 1. **Snapshot.** The plugin lists every local workspace (`workspace.list`) and its agents
    (`agents.list`), and keeps the Claude sessions that have a session id. Each one is a running
    terminal pane, a sleeping terminal pane or an Orca chat tab (see "How sessions are classified").
-   SSH and paired-host workspaces are skipped: ccacc only acts on this Mac. Right before ccacc runs,
-   the plugin takes the snapshot again and writes handoffs for any session that opened meanwhile
-   (up to three more times); if new sessions keep appearing it refuses the switch.
+   SSH and paired-host workspaces are skipped: ccacc only acts on this Mac. After the handoff files
+   are written, the plugin lists the sessions once more, ids only, right before ccacc runs. If a
+   new session showed up, it writes that handoff and checks again (at most three checks); if new
+   sessions keep appearing it refuses the switch. A session that is gone by the last check is not
+   relaunched.
 2. **Handoff files.** For each session it reads the transcript
    `~/.claude/projects/*/<sessionId>.jsonl` and writes a sanitized markdown copy to
    `/tmp/ccacc-handoff/<sessionId>.md` (folder mode 700, file mode 600). This happens before the
    switch, because the switch moves the old account's Claude history into its backup.
 3. **Switch.** It runs `ccacc use <name> --close-claude`, which closes every `claude` process,
    swaps the login and moves the history. If that fails, the panel and a notification show the
-   error and nothing is opened or closed. A switch always runs to the end once started.
+   error and nothing is opened or closed. A switch always runs to the end once started. If ccacc
+   runs longer than 5 minutes it gets SIGTERM, then SIGKILL 10 seconds later; the switch ends, and
+   the lock is released, only once the ccacc process has exited.
 4. **New sessions.** For every handoff it starts a new Claude session in the same workspace, on
    the same kind of surface (a terminal for terminal panes, a chat for chat tabs), whose first
    prompt is: `Read /tmp/ccacc-handoff/<sessionId>.md — it is the previous context of the work in
@@ -125,7 +131,8 @@ and `NO_COLOR=1`, and no stdin.
   `[old-session-id]`. They come from `~/.claude.json` `oauthAccount`, ccacc's backup
   `~/.claude/accounts/<active>.json` and the transcript's own `session-owner` records; no other field
   of the transcript is read as identity. Matching ignores case and also covers URL-encoded forms
-  (`%40`) and UUIDs written without hyphens. It happens before anything is shortened, so a cut never
+  (`encodeURIComponent`, and form encoding as in `URLSearchParams`: `%40`, `%2B`, `%27`, space as
+  `+`) and UUIDs written without hyphens. It happens before anything is shortened, so a cut never
   leaves part of one, and it never touches a placeholder, so running it twice changes nothing.
   Other UUIDs are kept.
 - Names are **not** replaced: the login's display name, full name and organization name stay in
@@ -145,6 +152,13 @@ and `NO_COLOR=1`, and no stdin.
   handed over; the result lists the local ones.
 - Orca only lists sessions it knows about. A Claude process started outside Orca is closed by the
   switch without a handoff.
+- The last session check and ccacc's kill are not one atomic step: a Claude session opened in the
+  moment between them is closed without a handoff.
+- If two Orca workers find the same stale lock at the same instant, both may clear it and both may
+  start a switch.
+- The lock counts as held while any process id it records is alive. If the system gives a recorded
+  id to an unrelated process after the switch's own process ended, the lock stays held until that
+  process exits; delete `/tmp/ccacc-handoff.lock` by hand to clear it.
 - `/tmp` is cleared on reboot, so handoff files do not outlive the next restart.
 
 ## Privacy

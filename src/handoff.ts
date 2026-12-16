@@ -94,7 +94,7 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-/** The spellings an identifier can take in a transcript: as written, URL-encoded, and a UUID without hyphens. */
+/** The spellings an identifier can take in a transcript: as written, URL-encoded (component and form), and a UUID without hyphens. */
 export function variants(value: string): string[] {
   const out = new Set([value])
   try {
@@ -103,6 +103,8 @@ export function variants(value: string): string[] {
     // a lone surrogate: no encoded form
   }
   out.add(value.replace(/@/g, '%40'))
+  // application/x-www-form-urlencoded, as URLSearchParams writes it: ' → %27, + → %2B, space → +.
+  out.add(new URLSearchParams({ v: value }).toString().slice(2))
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) {
     out.add(value.replace(/-/g, ''))
   }

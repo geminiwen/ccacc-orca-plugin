@@ -14,7 +14,7 @@ export const OLD_ORG = 'bbbbbbbb-0000-4000-8000-0000000000bb'
 export const OLD_NAME = 'Pat Example'
 export const OLD_DISPLAY = 'patex'
 export const OLD_ORG_NAME = 'Example Widgets Org'
-/** Only in ccacc's backup of the active login, not in the live .claude.json. */
+/** Another login's email: it appears in the conversation, but is never the old account's. */
 export const BACKUP_EMAIL = 'pat.backup@example.test'
 
 export const WORKSPACES = {
@@ -105,7 +105,9 @@ export function makeClaudeDir(): FakeEnv {
   mkdirSync(join(claudeDir, 'accounts'), { recursive: true })
   writeFileSync(
     join(claudeDir, 'accounts', 'work.json'),
-    JSON.stringify({ oauthAccount: { emailAddress: BACKUP_EMAIL, accountUuid: OLD_ACCOUNT, displayName: OLD_DISPLAY } })
+    JSON.stringify({
+      oauthAccount: { emailAddress: OLD_EMAIL.toUpperCase(), accountUuid: OLD_ACCOUNT, organizationUuid: OLD_ORG, displayName: OLD_DISPLAY }
+    })
   )
   return { root, claudeDir, claudeJson, handoffDir: join(root, 'handoff') }
 }
@@ -157,4 +159,14 @@ echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_new"},"pr
   chmodSync(ccacc, 0o755)
   chmodSync(orca, 0o755)
   return { ccacc, orca, log }
+}
+
+/** A fake ccacc that notes the SIGTERM it gets, ignores it, and keeps running. */
+export function stubbornScript(dir: string): { path: string; marker: string } {
+  const marker = join(dir, 'term.log')
+  const path = join(dir, 'stubborn')
+  // `ready` once the trap is set: a SIGTERM before that would still end bash.
+  writeFileSync(path, `#!/bin/bash\ntrap 'echo term >> "${marker}"' TERM\necho ready > "${marker}.ready"\nwhile true; do sleep 0.05; done\n`)
+  chmodSync(path, 0o755)
+  return { path, marker }
 }
