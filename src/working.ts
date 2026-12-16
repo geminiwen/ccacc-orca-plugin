@@ -1,5 +1,5 @@
 // Claude agents that are mid-turn: a switch would interrupt them, so the panel asks first.
-import type { WorkingAgent } from './protocol.ts'
+import type { WorkingAgent, WorkingList } from './protocol.ts'
 
 type Host = { call(method: string, params?: unknown): Promise<unknown> }
 
@@ -16,21 +16,32 @@ interface AgentRow {
   state: string
 }
 
+/** What `unchecked` names when not even the workspace list could be read. */
+export const ALL_WORKSPACES = '所有工作区（读不到工作区列表）'
+
 /**
  * Every Claude agent in a local workspace whose state is `working` or `blocked`. `waiting` and
  * `done` sit between turns and are left out. SSH and paired-host workspaces are skipped (the switch
- * leaves them alone), and so is a workspace whose agent list cannot be read. Throws when the
- * workspace list itself cannot be read.
+ * leaves them alone). A read that fails is not taken as "nobody works": the workspace is named in
+ * `unchecked` (or ALL_WORKSPACES when the workspace list itself fails), and never throws.
  */
-export async function listWorkingAgents(host: Host): Promise<WorkingAgent[]> {
-  const listed = (await host.call('workspace.list', {})) as { workspaces: WorkspaceRow[] }
+export async function listWorkingAgents(host: Host): Promise<WorkingList> {
+  let listed: { workspaces: WorkspaceRow[]; truncated?: boolean }
+  try {
+    listed = (await host.call('workspace.list', {})) as { workspaces: WorkspaceRow[]; truncated?: boolean }
+  } catch {
+    return { agents: [], unchecked: [ALL_WORKSPACES] }
+  }
   const found: WorkingAgent[] = []
+  const unchecked: string[] = listed.truncated ? ['工作区列表被截断，后面的工作区没查到'] : []
   for (const workspace of listed.workspaces) {
     if (workspace.hostId !== null && workspace.hostId !== 'local') continue
     let agents: AgentRow[]
     try {
       agents = ((await host.call('agents.list', { workspaceId: workspace.id })) as { agents: AgentRow[] }).agents
+      if (!Array.isArray(agents)) throw new Error('no agent list')
     } catch {
+      unchecked.push(workspace.name)
       continue
     }
     for (const agent of agents) {
@@ -44,5 +55,5 @@ export async function listWorkingAgents(host: Host): Promise<WorkingAgent[]> {
       })
     }
   }
-  return found
+  return { agents: found, unchecked }
 }

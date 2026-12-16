@@ -1,8 +1,10 @@
 // The real worker over a mock host, running fake ccacc and orca scripts as child processes.
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import * as main from '../src/worker.ts'
+import { commandExists } from '../src/worker.ts'
 import { STATE_KEY } from '../src/worker.ts'
 import { AGENTS, makeClaudeDir, makeFakeClis, WORKSPACES } from './support.ts'
 
@@ -87,7 +89,8 @@ function workingHost() {
 
 test('lists local Claude agents that are working or blocked, not codex, waiting, done or remote ones', async () => {
   const worker = await mountWorker(main, { host: workingHost().host })
-  const { agents } = await worker.request('ccacc.working')
+  const { agents, unchecked } = await worker.request('ccacc.working')
+  assert.deepEqual(unchecked, [])
   assert.deepEqual(agents, [
     { title: 'Fix login', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' },
     { title: 'Chat about docs', workspace: 'wt-two', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
@@ -114,7 +117,7 @@ test('switch: refuses while Claude agents work, unless forced', async () => {
   if (!refused.started) {
     assert.match(refused.reason, /有 2 个 Claude 正在工作/)
     assert.deepEqual(
-      refused.working?.map((a) => a.title),
+      refused.working?.agents.map((a) => a.title),
       ['Fix login', 'Chat about docs']
     )
   }
@@ -229,4 +232,71 @@ test('a switch held by another (restarted-away) process shows as running and blo
   } finally {
     sleeper.kill('SIGKILL')
   }
+})
+
+test('switch: an agent list that fails to read counts as unknown, not idle', async () => {
+  const { host: base, clis } = workingHost()
+  let calls = 0
+  const host = mockHost({
+    settings: base.data().settings as Record<string, string>,
+    results: {
+      'workspace.list': () => WORKSPACES,
+      // The first read times out; every later one would show a working agent.
+      'agents.list': (params: { workspaceId: string }) => {
+        if (params.workspaceId === 'repo1::/fake/wt-one' && ++calls === 1) throw new Error('timeout')
+        return WORKING[params.workspaceId as keyof typeof WORKING]
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const refused = await worker.request('ccacc.switch', { name: 'home' })
+  assert.equal(refused.started, false)
+  if (!refused.started) {
+    assert.deepEqual(refused.working?.unchecked, ['wt-one'])
+    assert.match(refused.reason, /读不到这些工作区的 agent 列表：wt-one/)
+  }
+  assert.ok(!existsSync(clis.log) || !readFileSync(clis.log, 'utf8').includes('ccacc use'))
+  await worker.deactivate()
+})
+
+test('switch: an unreadable workspace list also refuses without force', async () => {
+  const { host: base } = workingHost()
+  const host = mockHost({
+    settings: base.data().settings as Record<string, string>,
+    results: {
+      'workspace.list': () => {
+        throw new Error('boom')
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const refused = await worker.request('ccacc.switch', { name: 'home' })
+  assert.equal(refused.started, false)
+  if (!refused.started) assert.equal(refused.working?.unchecked.length, 1)
+  await worker.deactivate()
+})
+
+test('focus: focused:false from Orca is reported as not ok', async () => {
+  const { host: base } = workingHost()
+  const host = mockHost({
+    settings: base.data().settings as Record<string, string>,
+    results: { 'terminal.focus': () => ({ focused: false }) }
+  })
+  const worker = await mountWorker(main, { host })
+  const answer = await worker.request('ccacc.focus', { workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running' })
+  assert.equal(answer.ok, false)
+  if (!answer.ok) assert.match(answer.reason, /没能跳到它的终端/)
+  await worker.deactivate()
+})
+
+test('a bare ccacc command name is found on the runner PATH', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ccacc-path-test-'))
+  writeFileSync(join(dir, 'ccacc'), '#!/bin/sh\n')
+  chmodSync(join(dir, 'ccacc'), 0o755)
+  writeFileSync(join(dir, 'not-exec'), '')
+  assert.equal(commandExists('ccacc', `/nonexistent:${dir}`), true)
+  assert.equal(commandExists('not-exec', dir), false)
+  assert.equal(commandExists('ccacc', '/nonexistent'), false)
+  assert.equal(commandExists(join(dir, 'ccacc')), true)
+  assert.equal(commandExists('/nonexistent/ccacc'), false)
 })

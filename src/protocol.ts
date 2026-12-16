@@ -45,8 +45,20 @@ export interface WorkingAgent {
   state: 'working' | 'blocked'
 }
 
-/** `working` is set when the switch was refused because Claude agents are still working. */
-export type SwitchAnswer = { started: true } | { started: false; reason: string; working?: WorkingAgent[] }
+/**
+ * Claude agents mid-turn, and the workspaces whose agents could not be read (so they may hold more).
+ * Either one non-empty means a switch needs the person's second press.
+ */
+export interface WorkingList {
+  agents: WorkingAgent[]
+  unchecked: string[]
+}
+
+/**
+ * `working` is set when the switch was refused because Claude agents are still working, or some
+ * workspaces could not be checked: pressing again with `force` goes ahead.
+ */
+export type SwitchAnswer = { started: true } | { started: false; reason: string; working?: WorkingList }
 
 export type FocusAnswer = { ok: true } | { ok: false; reason: string }
 
@@ -69,7 +81,7 @@ declare module 'orca' {
      */
     'ccacc.switch': { input: { name: string; force?: boolean }; output: SwitchAnswer }
     /** Claude agents in local workspaces that are mid-turn now. */
-    'ccacc.working': { output: { agents: WorkingAgent[] } }
+    'ccacc.working': { output: WorkingList }
     /** Shows an agent: focuses its terminal pane, or opens its workspace for a chat. */
     'ccacc.focus': { input: { workspaceId: string; terminalId: string | null }; output: FocusAnswer }
     /** Whether a switch runs now and the last one's outcome, for a panel opened (or reopened) later. */

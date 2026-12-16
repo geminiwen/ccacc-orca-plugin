@@ -32,7 +32,7 @@ function host(list: ListAnswer | (() => ListAnswer), extra: Record<string, unkno
       'ccacc.list': typeof list === 'function' ? list : () => list,
       'ccacc.state': () => IDLE,
       'ccacc.switch': () => ({ started: true }),
-      'ccacc.working': () => ({ agents: [] }),
+      'ccacc.working': () => ({ agents: [], unchecked: [] }),
       'ccacc.focus': () => ({ ok: true }),
       ...extra
     }
@@ -178,7 +178,7 @@ const PANE: WorkingAgent = { title: 'Fix login', workspace: 'wt-one', workspaceI
 const CHAT: WorkingAgent = { title: 'Docs chat', workspace: 'wt-two', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
 
 test('lists the Claude agents that are working, each with a 查看 button', async () => {
-  panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents: [PANE, CHAT] }) }) })
+  panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents: [PANE, CHAT], unchecked: [] }) }) })
   assert.ok(callouts(panel).includes('有 2 个 Claude 正在工作'))
   assert.ok(panel.find({ text: 'Fix login · wt-one · 正在工作' }))
   assert.ok(panel.find({ text: 'Docs chat · wt-two · 等待确认' }))
@@ -199,7 +199,7 @@ test('查看 focuses a pane by terminal and a chat by opening its workspace', as
   const focused: unknown[] = []
   panel = await mount(panelModule, {
     host: host(LIST, {
-      'ccacc.working': () => ({ agents: [PANE, CHAT] }),
+      'ccacc.working': () => ({ agents: [PANE, CHAT], unchecked: [] }),
       'ccacc.focus': (input: unknown) => {
         focused.push(input)
         return { ok: true }
@@ -218,7 +218,7 @@ test('查看 focuses a pane by terminal and a chat by opening its workspace', as
 test('a failed 查看 is shown under the list', async () => {
   panel = await mount(panelModule, {
     host: host(LIST, {
-      'ccacc.working': () => ({ agents: [PANE] }),
+      'ccacc.working': () => ({ agents: [PANE], unchecked: [] }),
       'ccacc.focus': () => ({ ok: false, reason: '没能打开它：gone' })
     })
   })
@@ -230,10 +230,10 @@ test('confirm: with agents working, the first press only asks; 仍然切换 swit
   const switches: unknown[] = []
   panel = await mount(panelModule, {
     host: host(LIST, {
-      'ccacc.working': () => ({ agents: [] }),
+      'ccacc.working': () => ({ agents: [], unchecked: [] }),
       'ccacc.switch': (input: { name: string; force?: boolean }) => {
         switches.push(input)
-        return input.force ? { started: true } : { started: false, reason: '有 1 个 Claude 正在工作，切换会打断它们', working: [PANE] }
+        return input.force ? { started: true } : { started: false, reason: '有 1 个 Claude 正在工作，切换会打断它们', working: { agents: [PANE], unchecked: [] } }
       }
     })
   })
@@ -272,7 +272,7 @@ test('confirm: with no agent working, one press switches', async () => {
 
 test('the list follows agent.status.changed', async () => {
   let agents: WorkingAgent[] = []
-  panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents }) }) })
+  panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents, unchecked: [] }) }) })
   assert.ok(!callouts(panel).some((t) => /Claude 正在工作/.test(t)))
   agents = [PANE]
   await panel.emit('agent.status.changed', {
@@ -298,7 +298,7 @@ test('the list follows agent.status.changed', async () => {
 
 test('the refresh button reloads the working list', async () => {
   let agents: WorkingAgent[] = []
-  panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents }) }) })
+  panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents, unchecked: [] }) }) })
   agents = [CHAT]
   await panel.press({ label: '刷新账号列表' })
   await panel.settled()
@@ -312,4 +312,70 @@ test('a missing ccacc says it is not installed', async () => {
   assert.ok(callouts(panel).includes('没有安装 ccacc'))
   assert.ok(panel.find({ text: /请先安装 ccacc/ }))
   assert.ok(panel.find({ role: 'button', text: '重试' }))
+})
+
+/** A worker that refuses an unforced switch while PANE works, recording every request. */
+function refusingHost(switches: unknown[]) {
+  return host(LIST, {
+    'ccacc.switch': (input: { name: string; force?: boolean }) => {
+      switches.push(input)
+      return input.force ? { started: true } : { started: false, reason: '有 1 个 Claude 正在工作', working: { agents: [PANE], unchecked: [] } }
+    }
+  })
+}
+
+const MULTI: ListAnswer = {
+  ...LIST,
+  accounts: [...(LIST.ok ? LIST.accounts : []), { name: 'other', email: null, plan: 'Pro', weeklyResetAt: null, loginExpiresAt: null, active: false }]
+}
+
+test('confirm: choosing another account drops the pending confirmation; force only for the warned account', async () => {
+  const switches: unknown[] = []
+  const switchHandler = (input: { name: string; force?: boolean }) => {
+    switches.push(input)
+    return input.force ? { started: true } : { started: false, reason: '有 1 个 Claude 正在工作', working: { agents: [PANE], unchecked: [] } }
+  }
+  panel = await mount(panelModule, { host: host(MULTI, { 'ccacc.switch': switchHandler }) })
+  await panel.press(switchButton)
+  assert.ok(panel.find({ role: 'button', text: '仍然切换' }))
+  await panel.select({ label: '账号' }, 'other')
+  assert.equal(panel.find({ role: 'button', text: '仍然切换' }), null)
+  assert.ok(panel.find(switchButton))
+  await panel.press(switchButton)
+  // Back to home: still asks again, because other's warning is not home's.
+  await panel.select({ label: '账号' }, 'home')
+  assert.ok(panel.find(switchButton))
+  await panel.press(switchButton)
+  await panel.press({ role: 'button', text: '仍然切换' })
+  assert.deepEqual(switches, [{ name: 'home' }, { name: 'other' }, { name: 'home' }, { name: 'home', force: true }])
+})
+
+test('confirm: refreshing the list drops the pending confirmation', async () => {
+  const switches: unknown[] = []
+  panel = await mount(panelModule, { host: refusingHost(switches) })
+  await panel.press(switchButton)
+  assert.ok(panel.find({ role: 'button', text: '仍然切换' }))
+  await panel.press({ label: '刷新账号列表' })
+  assert.equal(panel.find({ role: 'button', text: '仍然切换' }), null)
+  await panel.press(switchButton)
+  assert.deepEqual(switches, [{ name: 'home' }, { name: 'home' }])
+})
+
+test('workspaces that could not be checked are named, and need the second press', async () => {
+  const switches: unknown[] = []
+  panel = await mount(panelModule, {
+    host: host(LIST, {
+      'ccacc.switch': (input: { name: string; force?: boolean }) => {
+        switches.push(input)
+        return input.force
+          ? { started: true }
+          : { started: false, reason: '读不到这些工作区的 agent 列表：wt-two', working: { agents: [], unchecked: ['wt-two'] } }
+      }
+    })
+  })
+  await panel.press(switchButton)
+  assert.ok(callouts(panel).includes('没法确认有没有 Claude 正在工作'))
+  assert.ok(panel.find({ text: '读不到这些工作区的 agent 列表：wt-two' }))
+  await panel.press({ role: 'button', text: '仍然切换' })
+  assert.deepEqual(switches, [{ name: 'home' }, { name: 'home', force: true }])
 })

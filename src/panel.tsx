@@ -18,7 +18,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { Account, ListAnswer, SessionNote, SwitchResult, WorkingAgent } from './protocol.ts'
+import type { Account, ListAnswer, SessionNote, SwitchResult, WorkingAgent, WorkingList } from './protocol.ts'
 
 type ListState = { status: 'loading' } | ListAnswer
 
@@ -28,10 +28,13 @@ const busy = atom(false)
 const step = atom<string | null>(null)
 const result = atom<SwitchResult | null>(null)
 const startError = atom<string | null>(null)
-/** Claude agents mid-turn, as the worker last listed them. */
-const working = atom<WorkingAgent[]>([])
-/** The worker refused the switch because agents were working: the next press goes ahead anyway. */
-const confirming = atom(false)
+/** Claude agents mid-turn, and workspaces that could not be checked, as the worker last listed them. */
+const working = atom<WorkingList>({ agents: [], unchecked: [] })
+/**
+ * The account whose switch the worker refused because agents were working (or unknown): pressing
+ * again for that same account goes ahead. Cleared when the selection or the list changes.
+ */
+const confirmedFor = atom<string | null>(null)
 const focusError = atom<string | null>(null)
 
 export function optionLabel(account: Account): string {
@@ -111,7 +114,7 @@ function loadWorking(): Promise<void> {
       workingAgain = false
       try {
         const answer = await plugin.request('ccacc.working')
-        set(working, answer.agents)
+        set(working, answer)
       } catch {
         // The worker could not answer: leave what the panel shows.
       }
@@ -131,7 +134,17 @@ async function focusAgent(agent: WorkingAgent): Promise<void> {
   }
 }
 
+function hasWorking(list: WorkingList): boolean {
+  return list.agents.length > 0 || list.unchecked.length > 0
+}
+
+function select(name: string): void {
+  set(selected, name)
+  set(confirmedFor, null)
+}
+
 async function refresh(): Promise<void> {
+  set(confirmedFor, null)
   void loadWorking()
   set(list, { status: 'loading' })
   try {
@@ -149,7 +162,8 @@ async function refresh(): Promise<void> {
 async function confirmSwitch(): Promise<void> {
   const name = read(selected)
   if (!name || read(busy)) return
-  const force = read(confirming) && read(working).length > 0
+  // Only for the account the person was warned about, and only while the warning still shows.
+  const force = read(confirmedFor) === name && hasWorking(read(working))
   set(startError, null)
   set(result, null)
   set(busy, true)
@@ -157,12 +171,12 @@ async function confirmSwitch(): Promise<void> {
   try {
     const answer = await plugin.request('ccacc.switch', force ? { name, force: true } : { name })
     if (answer.started) {
-      set(confirming, false)
-    } else if (answer.working && answer.working.length > 0) {
+      set(confirmedFor, null)
+    } else if (answer.working && hasWorking(answer.working)) {
       set(busy, false)
       set(step, null)
       set(working, answer.working)
-      set(confirming, true)
+      set(confirmedFor, name)
     } else {
       set(busy, false)
       set(step, null)
@@ -177,7 +191,7 @@ async function confirmSwitch(): Promise<void> {
 
 export function setup(ctx: PanelContext): void {
   // A confirmation is only good for the panel the person saw it in.
-  set(confirming, false)
+  set(confirmedFor, null)
   set(focusError, null)
   ctx.subscriptions.push(
     plugin.on('ccacc.switch.progress', ({ step: now }) => {
@@ -211,11 +225,14 @@ function NoteList({ notes }: { notes: SessionNote[] }) {
 
 const STATE_TEXT: Record<WorkingAgent['state'], string> = { working: '正在工作', blocked: '等待确认' }
 
-function WorkingList({ agents, asking, error }: { agents: WorkingAgent[]; asking: boolean; error: string | null }) {
+function WorkingView({ list, asking, error }: { list: WorkingList; asking: boolean; error: string | null }) {
+  const { agents, unchecked } = list
+  const title = agents.length > 0 ? `有 ${agents.length} 个 Claude 正在工作` : '没法确认有没有 Claude 正在工作'
   return (
-    <Callout tone="warning" title={`有 ${agents.length} 个 Claude 正在工作`}>
+    <Callout tone="warning" title={title}>
       <Stack gap="xs">
         {asking ? <Text size="sm">切换会打断它们。确定要切换，再按一次「仍然切换」。</Text> : null}
+        {unchecked.length > 0 ? <Text size="xs">{`读不到这些工作区的 agent 列表：${unchecked.join('、')}`}</Text> : null}
         {agents.map((agent) => (
           <Row gap="sm" align="center">
             <Box grow>
@@ -295,8 +312,8 @@ export default function Panel() {
   const chosen = all.find((a) => a.name === name) ?? null
   const finished = read(result)
   const failedStart = read(startError)
-  const busyAgents = read(working)
-  const asking = read(confirming) && busyAgents.length > 0
+  const workingNow = read(working)
+  const asking = name !== null && read(confirmedFor) === name && hasWorking(workingNow)
 
   if ('status' in state) {
     return <Spinner label="正在读取 ccacc 账号" />
@@ -335,7 +352,7 @@ export default function Panel() {
             value={name ?? undefined}
             options={all.map((account) => ({ value: account.name, label: optionLabel(account) }))}
             disabled={isBusy}
-            onChange={(value) => set(selected, value)}
+            onChange={select}
           />
         </Box>
         <Button variant="solid" tone="accent" disabled={switchDisabled} onPress={confirmSwitch}>
@@ -343,7 +360,7 @@ export default function Panel() {
         </Button>
         <IconButton icon="refresh" label="刷新账号列表" variant="ghost" onPress={refresh} />
       </Row>
-      {busyAgents.length > 0 && !isBusy ? <WorkingList agents={busyAgents} asking={asking} error={read(focusError)} /> : null}
+      {hasWorking(workingNow) && !isBusy ? <WorkingView list={workingNow} asking={asking} error={read(focusError)} /> : null}
       {chosen ? <Details account={chosen} /> : null}
       {isBusy ? <Spinner label={read(step) ?? '正在切换'} /> : null}
       {failedStart ? (

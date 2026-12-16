@@ -13,7 +13,8 @@ expires, and a warning that switching closes every running Claude process on thi
 ones outside Orca. The button is disabled while a switch runs and when the current account is
 selected.
 
-If ccacc is not found at the configured path, the panel says so ("没有安装 ccacc") and points to
+If ccacc is not found at the configured path (a bare name such as `ccacc` is looked up on the PATH
+the plugin gives its child processes), the panel says so ("没有安装 ccacc") and points to
 ccacc's install page and the ccacc 路径 setting.
 
 ### Claude agents still working
@@ -27,12 +28,19 @@ workspace and 正在工作 or 等待确认, with a **查看** button. 查看 foc
 
 The list is loaded when the panel opens, when you press the refresh button, and again whenever Orca
 reports an agent status change (`agent.status.changed`, which the panel subscribes to while it is
-open). Orca sends that event for terminal panes only, so a chat tab that finishes its turn leaves the
-list when you refresh.
+open; Orca sends it for terminal panes and for chat tabs). When a chat tab is closed, Orca only drops
+its row and sends no status change, so it may stay in the list until you refresh.
+
+If Orca cannot list the agents of a workspace (or the workspace list itself), the plugin does not
+assume nobody is working there: the warning names the workspaces it could not check, and the switch
+also needs the second press. A 查看 that Orca could not carry out (for example it did not move to
+the terminal) is shown under the list.
 
 When you press **确认切换**, the worker checks the agents again at that moment. If any Claude is
 working, the switch does not start: the panel shows the list and the button turns into
-**仍然切换**. Pressing it starts the switch anyway. If none is working, the switch starts at once.
+**仍然切换**. Pressing it starts the switch anyway, to the account you were warned about: choosing
+another account or refreshing the list asks again from the start. If none is working, the switch
+starts at once.
 
 Pressing **确认切换** (or **仍然切换**) runs these steps in order:
 

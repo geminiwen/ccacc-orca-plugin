@@ -1,10 +1,10 @@
 // The plugin's worker: lists ccacc accounts for the panel and runs the switch.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { existsSync } from 'node:fs'
+import { accessSync, constants, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { FocusAnswer, ListAnswer, SwitchAnswer, SwitchResult, SwitchState } from './protocol.ts'
-import { expandHome, runProcess } from './run.ts'
+import { childPath, expandHome, runProcess } from './run.ts'
 import { liveLock } from './lock.ts'
 import { listAccounts, lockHeldMessage, performSwitch, summarize } from './switch.ts'
 import { listWorkingAgents } from './working.ts'
@@ -23,6 +23,23 @@ export function resolveOrcaPath(configured: string, execPath: string = process.e
     if (existsSync(own)) return own
   }
   return ORCA_CLIS.find((path) => existsSync(path)) ?? 'orca'
+}
+
+/**
+ * Whether the ccacc setting names something the runner can start: a path that exists, or a bare
+ * command name found on the PATH the runner gives its children.
+ */
+export function commandExists(command: string, path: string = childPath()): boolean {
+  if (command.includes('/')) return existsSync(command)
+  return path.split(':').some((dir) => {
+    if (!dir) return false
+    try {
+      accessSync(join(dir, command), constants.X_OK)
+      return true
+    } catch {
+      return false
+    }
+  })
 }
 
 /** Claude Code's config folder, as Claude Code finds it: CLAUDE_CONFIG_DIR, else ~/.claude. */
@@ -129,7 +146,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const busy = running !== null || (await heldBySomeoneElse().catch(() => null)) !== null
     try {
       const { ccaccPath } = await settings()
-      if (!existsSync(ccaccPath)) {
+      if (!commandExists(ccaccPath)) {
         return {
           ok: false,
           missing: true,
@@ -148,12 +165,13 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const host = orca.host as unknown as { call(method: string, params?: unknown): Promise<unknown> }
 
-  orca.panels.handle('ccacc.working', async () => ({ agents: await listWorkingAgents(host) }))
+  orca.panels.handle('ccacc.working', () => listWorkingAgents(host))
 
   orca.panels.handle('ccacc.focus', async ({ workspaceId, terminalId }): Promise<FocusAnswer> => {
     try {
       if (typeof terminalId === 'string' && terminalId) {
-        await host.call('terminal.focus', { terminalId })
+        const answer = (await host.call('terminal.focus', { terminalId })) as { focused?: boolean } | null
+        if (answer?.focused === false) return { ok: false, reason: '没能跳到它的终端，Orca 没有切过去，请再按一次或手动打开' }
       } else if (typeof workspaceId === 'string' && workspaceId) {
         await host.call('workspace.open', { workspaceId })
       } else {
@@ -170,15 +188,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (running) return { started: false, reason: '已经有一次切换在进行' }
     // Checked now, not from what the panel last showed: a switch would interrupt these agents, so
     // it goes ahead only when the person has seen them and pressed again (force).
+    // A workspace that could not be read counts as unknown, never as idle.
     if (force !== true) {
-      let working
-      try {
-        working = await listWorkingAgents(host)
-      } catch (error) {
-        return { started: false, reason: `读不到 Orca 的 agent 列表，没有切换：${(error as Error).message}` }
-      }
-      if (working.length > 0) {
-        return { started: false, reason: `有 ${working.length} 个 Claude 正在工作，切换会打断它们`, working }
+      const working = await listWorkingAgents(host)
+      if (working.agents.length > 0 || working.unchecked.length > 0) {
+        const parts = []
+        if (working.agents.length > 0) parts.push(`有 ${working.agents.length} 个 Claude 正在工作，切换会打断它们`)
+        if (working.unchecked.length > 0) parts.push(`读不到这些工作区的 agent 列表：${working.unchecked.join('、')}`)
+        return { started: false, reason: parts.join('；'), working }
       }
     }
     const config = await settings()
