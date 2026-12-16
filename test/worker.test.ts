@@ -131,3 +131,34 @@ test('while a switch runs, state says running', async () => {
   assert.equal((await worker.request('ccacc.state')).running, false)
   await worker.deactivate()
 })
+
+test('a switch held by another (restarted-away) process shows as running and blocks a new one', async () => {
+  const { spawn } = await import('node:child_process')
+  const { env, host } = setup()
+  const sleeper = spawn('sleep', ['30'], { stdio: 'ignore' })
+  try {
+    // The previous worker died; its ccacc child (here: sleeper) still runs and holds the lock.
+    writeFileSync(`${env.handoffDir}.lock`, JSON.stringify({ pids: [999999, sleeper.pid], account: 'home', startedAt: 5 }))
+    const seeded = mockHost({
+      storage: { [STATE_KEY]: { running: true, account: 'home', startedAt: 5, result: null } },
+      settings: host.data().settings as Record<string, string>
+    })
+    const worker = await mountWorker(main, { host: seeded })
+    const state = await worker.request('ccacc.state')
+    assert.equal(state.running, true)
+    assert.equal(state.account, 'home')
+    assert.equal((await worker.request('ccacc.list')).busy, true)
+    const answer = await worker.request('ccacc.switch', { name: 'home' })
+    assert.equal(answer.started, false)
+    if (!answer.started) assert.match(answer.reason, /切换到 home 的切换还在进行/)
+    sleeper.kill('SIGKILL')
+    await new Promise((resolve) => sleeper.once('exit', resolve))
+    // Its process is gone: the stored switch is now reported as interrupted.
+    const after = await worker.request('ccacc.state')
+    assert.equal(after.running, false)
+    assert.match(after.result?.error ?? '', /上一次切换没有正常结束/)
+    await worker.deactivate()
+  } finally {
+    sleeper.kill('SIGKILL')
+  }
+})

@@ -5,7 +5,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ListAnswer, SwitchAnswer, SwitchResult, SwitchState } from './protocol.ts'
 import { expandHome, runProcess } from './run.ts'
-import { listAccounts, performSwitch, summarize } from './switch.ts'
+import { liveLock } from './lock.ts'
+import { listAccounts, lockHeldMessage, performSwitch, summarize } from './switch.ts'
 
 export const DEFAULT_CCACC_PATH = '~/.local/bin/ccacc'
 export const DEFAULT_HANDOFF_DIR = '/tmp/ccacc-handoff'
@@ -80,6 +81,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       handoffDir: expandHome(text(all.handoffDir, DEFAULT_HANDOFF_DIR))
     }
   }
+  /** Beside the handoff folder, shared by every worker process (see lock.ts). */
+  const lockPathFor = (handoffDir: string) => `${handoffDir.replace(/\/+$/, '')}.lock`
+  const heldBySomeoneElse = async () => (running ? null : liveLock(lockPathFor((await settings()).handoffDir)))
 
   const save = async (state: StoredState): Promise<void> => {
     try {
@@ -93,6 +97,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   const currentState = async (): Promise<SwitchState> => {
     if (running) {
       return { running: true, account: running.account, startedAt: running.startedAt, step: running.step, result: null }
+    }
+    // A switch another worker process started (this one restarted since) still runs while its lock lives.
+    const holder = await heldBySomeoneElse()
+    if (holder) {
+      return {
+        running: true,
+        account: holder.account || null,
+        startedAt: holder.startedAt,
+        step: '上一个插件进程启动的切换还在进行',
+        result: null
+      }
     }
     let stored: unknown = null
     try {
@@ -110,7 +125,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   orca.panels.handle('ccacc.list', async (): Promise<ListAnswer> => {
-    const busy = running !== null
+    const busy = running !== null || (await heldBySomeoneElse().catch(() => null)) !== null
     try {
       const { ccaccPath } = await settings()
       const listed = await listAccounts(runProcess, ccaccPath)
@@ -127,6 +142,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const config = await settings()
     // Checked after the last await, so two quick presses never start two switches.
     if (running) return { started: false, reason: '已经有一次切换在进行' }
+    const holder = await liveLock(lockPathFor(config.handoffDir))
+    // Checked again after that await: performSwitch takes the lock itself, atomically.
+    if (running) return { started: false, reason: '已经有一次切换在进行' }
+    if (holder) return { started: false, reason: lockHeldMessage(holder) }
     const claude = claudePaths()
     const startedAt = Date.now()
     const current = { job: null as unknown as Promise<SwitchResult>, account: name, startedAt, step: '准备切换' }
@@ -141,6 +160,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         handoffDir: config.handoffDir,
         claudeDir: claude.dir,
         claudeJsonPath: claude.json,
+        lockPath: lockPathFor(config.handoffDir),
         progress: (step) => {
           current.step = step
           orca.panels.post('ccacc.switch.progress', { step })

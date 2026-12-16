@@ -34,13 +34,15 @@ interface HarnessOptions {
   accountAnswer?: RunResult
   listJson?: unknown
   workspaces?: unknown
-  agents?: Record<string, unknown>
+  /** A fixed table, or one per call (1-based count of agents.list calls). */
+  agents?: Record<string, unknown> | ((call: number) => Record<string, unknown>)
 }
 
 function harness(options: HarnessOptions = {}) {
   const env = makeClaudeDir()
   const events: string[] = []
   const launches: string[][] = []
+  let agentsCalls = 0
   const run: Runner = async (command, args) => {
     if (command === 'ccacc' && args[0] === 'list') {
       events.push('ccacc list')
@@ -83,7 +85,9 @@ function harness(options: HarnessOptions = {}) {
         if (method === 'agents.list') {
           const id = (params as { workspaceId: string }).workspaceId
           events.push(`agents.list ${id}`)
-          const answer = (options.agents ?? AGENTS)[id]
+          agentsCalls++
+          const table = typeof options.agents === 'function' ? options.agents(agentsCalls) : (options.agents ?? AGENTS)
+          const answer = table[id]
           if (answer instanceof Error) throw answer
           return answer
         }
@@ -96,6 +100,7 @@ function harness(options: HarnessOptions = {}) {
     handoffDir: env.handoffDir,
     claudeDir: env.claudeDir,
     claudeJsonPath: env.claudeJson,
+    lockPath: join(env.root, 'switch.lock'),
     progress: () => {},
     log: () => {}
   }
@@ -114,7 +119,10 @@ test('snapshot, then handoff files, then ccacc, then launches, then closing the 
     'workspace.list',
     'agents.list repo1::/fake/wt-one',
     'agents.list identity:fake-two',
-    // the SSH workspace is never asked
+    // the SSH workspace is never asked; a second snapshot finds nothing new
+    'workspace.list',
+    'agents.list repo1::/fake/wt-one',
+    'agents.list identity:fake-two',
     'ccacc use home --close-claude [handoffs: 3]',
     'orca agent launch terminal',
     'orca agent launch terminal',
@@ -159,15 +167,15 @@ test('handoff files are private and carry none of the old identifiers', async ()
       OLD_ACCOUNT,
       OLD_ACCOUNT.replace(/-/g, ''),
       OLD_ORG,
-      OLD_NAME,
-      OLD_DISPLAY,
-      OLD_ORG_NAME,
       id
     ]
     for (const secret of secrets) assert.ok(!text.toLowerCase().includes(secret.toLowerCase()), `${secret} leaked`)
-    for (const placeholder of ['[old-account-email]', '[old-session-id]', '[old-account-id]', '[old-account-name]', '[old-org-name]']) {
+    for (const placeholder of ['[old-account-email]', '[old-session-id]', '[old-account-id]']) {
       assert.ok(text.includes(placeholder), `${placeholder} missing`)
     }
+    // Names are left alone (they collide with ordinary words and code).
+    for (const name of [OLD_NAME, OLD_DISPLAY, OLD_ORG_NAME]) assert.ok(text.includes(name), `${name} was scrubbed`)
+    assert.ok(!text.includes('[old-account-name]') && !text.includes('[old-org-name]'))
   }
 })
 
@@ -220,26 +228,114 @@ function assertRefused(events: readonly string[], env: { handoffDir: string }) {
   assert.ok(!existsSync(env.handoffDir), 'handoff written')
 }
 
-test('refuses before anything when the old login cannot be identified', async () => {
-  const h = harness({
-    listJson: { ...LIST_JSON, accounts: LIST_JSON.accounts.map((a) => ({ ...a, email: null })) }
-  })
-  writeFileSync(h.env.claudeJson, JSON.stringify({ oauthAccount: { displayName: 'someone' } }))
-  rmSync(join(h.env.claudeDir, 'accounts'), { recursive: true })
-  const result = await performSwitch(h.deps, 'home')
-  assert.equal(result.ok, false)
-  assert.match(result.error ?? '', /读不到当前登录账号的邮箱或账号 ID/)
-  assert.deepEqual(h.events, ['ccacc list'])
-  assertRefused(h.events, h.env)
+test('refuses before anything unless both the email and the account id of the login are known', async () => {
+  const cases: [Record<string, unknown>, Record<string, unknown> | null, RegExp][] = [
+    // email only (the account id could leak from tool results)
+    [{ oauthAccount: { emailAddress: OLD_EMAIL, organizationUuid: OLD_ORG } }, null, /读不到当前登录账号的账号 ID/],
+    // account id only
+    [{ oauthAccount: { accountUuid: OLD_ACCOUNT } }, null, /读不到当前登录账号的邮箱（/],
+    // nothing; names do not count
+    [{ oauthAccount: { displayName: 'someone' } }, { oauthAccount: { fullName: 'Someone Else' } }, /读不到当前登录账号的邮箱和账号 ID/]
+  ]
+  for (const [live, backup, error] of cases) {
+    const h = harness()
+    writeFileSync(h.env.claudeJson, JSON.stringify(live))
+    if (backup) writeFileSync(join(h.env.claudeDir, 'accounts', 'work.json'), JSON.stringify(backup))
+    else rmSync(join(h.env.claudeDir, 'accounts'), { recursive: true })
+    const result = await performSwitch(h.deps, 'home')
+    assert.equal(result.ok, false)
+    assert.match(result.error ?? '', error)
+    // ccacc's own list email does not count as identity either.
+    assert.deepEqual(h.events, ['ccacc list'])
+    assertRefused(h.events, h.env)
+  }
 })
 
 test('the ccacc backup alone is enough to identify the old login', async () => {
-  const h = harness({ listJson: { ...LIST_JSON, accounts: LIST_JSON.accounts.map((a) => ({ ...a, email: null })) } })
+  const h = harness()
   writeFileSync(h.env.claudeJson, '{}')
   const result = await performSwitch(h.deps, 'home')
   assert.equal(result.ok, true)
   const text = readFileSync(join(h.env.handoffDir, `${RUNNING}.md`), 'utf8')
   assert.ok(!text.includes(BACKUP_EMAIL))
+  assert.ok(!text.includes(OLD_ACCOUNT))
+  // The org id comes from the transcript's session-owner record.
+  assert.ok(!text.includes(OLD_ORG))
+})
+
+test('a session opened after the first snapshot gets a handoff before the kill', async () => {
+  const late = { terminalId: 'term_late', title: 'Late one', agent: 'claude', state: 'working', stateStartedAt: 2, sessionId: CHAT }
+  const withoutChat = {
+    ...AGENTS,
+    'identity:fake-two': { agents: [] }
+  }
+  const withChat = { ...AGENTS, 'identity:fake-two': { agents: [late] } }
+  // Calls 1-2 are the first snapshot (two local workspaces); the chat appears from call 3 on.
+  const h = harness({ agents: (call) => (call <= 2 ? withoutChat : withChat) })
+  const result = await performSwitch(h.deps, 'home')
+  assert.equal(result.ok, true)
+  assert.equal(h.events.filter((e) => e === 'workspace.list').length, 3)
+  assert.ok(h.events.includes('ccacc use home --close-claude [handoffs: 3]'))
+  assert.ok(existsSync(join(h.env.handoffDir, `${CHAT}.md`)))
+  assert.ok(h.events.includes('orca terminal close term_late'))
+})
+
+test('refuses when new sessions keep appearing', async () => {
+  let n = 0
+  const h = harness({
+    agents: (call) => {
+      if (call % 2 === 1) n++
+      return {
+        ...AGENTS,
+        'identity:fake-two': {
+          agents: [{ terminalId: 't', title: 'x', agent: 'claude', state: 'working', stateStartedAt: 1, sessionId: `7000000${n}-0000-4000-8000-000000000000` }]
+        }
+      }
+    }
+  })
+  const result = await performSwitch(h.deps, 'home')
+  assert.equal(result.ok, false)
+  assert.match(result.error ?? '', /一直有新的 Claude 会话打开/)
+  assert.equal(h.events.filter((e) => e === 'workspace.list').length, 4)
+  assert.ok(!h.events.some((e) => e.startsWith('ccacc use')))
+})
+
+test('a second switch is refused while another process holds the lock, and a stale lock is cleared', async () => {
+  const { spawn } = await import('node:child_process')
+  const h = harness()
+  const lockPath = join(h.env.root, 'switch.lock')
+  const sleeper = spawn('sleep', ['30'], { stdio: 'ignore' })
+  try {
+    writeFileSync(lockPath, JSON.stringify({ pids: [999999, sleeper.pid], account: 'home', startedAt: 1 }))
+    const refused = await performSwitch(h.deps, 'home')
+    assert.equal(refused.ok, false)
+    assert.match(refused.error ?? '', new RegExp(`切换到 home 的切换还在进行（进程 999999、${sleeper.pid}）`))
+    assert.deepEqual(h.events, [])
+  } finally {
+    sleeper.kill('SIGKILL')
+    await new Promise((resolve) => sleeper.once('exit', resolve))
+  }
+  // Every pid in it is dead now: the lock is stale and the switch goes ahead, then releases it.
+  const result = await performSwitch(h.deps, 'home')
+  assert.equal(result.ok, true)
+  assert.ok(!existsSync(lockPath))
+})
+
+test('the lock records the ccacc child pid while it runs', async () => {
+  const h = harness()
+  const lockPath = join(h.env.root, 'switch.lock')
+  let seen: { pids: number[] } | null = null
+  const run = h.deps.run
+  h.deps.run = async (command, args, options) => {
+    if (command === 'ccacc' && args[0] === 'use') {
+      options?.onSpawn?.(424242)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      seen = JSON.parse(readFileSync(lockPath, 'utf8'))
+    }
+    return run(command, args, options)
+  }
+  await performSwitch(h.deps, 'home')
+  assert.deepEqual(seen!.pids, [process.pid, 424242])
 })
 
 test('refuses when Orca routes Claude to a managed account, or the account cannot be read', async () => {

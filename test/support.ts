@@ -103,7 +103,10 @@ export function makeClaudeDir(): FakeEnv {
   )
   // ccacc's backup of the active account ("work").
   mkdirSync(join(claudeDir, 'accounts'), { recursive: true })
-  writeFileSync(join(claudeDir, 'accounts', 'work.json'), JSON.stringify({ oauthAccount: { emailAddress: BACKUP_EMAIL } }))
+  writeFileSync(
+    join(claudeDir, 'accounts', 'work.json'),
+    JSON.stringify({ oauthAccount: { emailAddress: BACKUP_EMAIL, accountUuid: OLD_ACCOUNT, displayName: OLD_DISPLAY } })
+  )
   return { root, claudeDir, claudeJson, handoffDir: join(root, 'handoff') }
 }
 

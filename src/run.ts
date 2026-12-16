@@ -10,7 +10,13 @@ export interface RunResult {
   failure?: string
 }
 
-export type Runner = (command: string, args: readonly string[], options?: { timeoutMs?: number }) => Promise<RunResult>
+export interface RunOptions {
+  timeoutMs?: number
+  /** Called with the child's pid as soon as it starts. */
+  onSpawn?: (pid: number) => void
+}
+
+export type Runner = (command: string, args: readonly string[], options?: RunOptions) => Promise<RunResult>
 
 const MAX_OUTPUT = 4 * 1024 * 1024
 
@@ -55,6 +61,7 @@ export const runProcess: Runner = (command, args, options = {}) => {
       resolve({ code: null, stdout, stderr, failure: `无法运行 ${command}：${(error as Error).message}` })
       return
     }
+    if (child.pid !== undefined) options.onSpawn?.(child.pid)
     const timer = setTimeout(() => {
       child.kill('SIGTERM')
       finish({ code: null, stdout, stderr, failure: `${command} 超过 ${Math.round(timeoutMs / 1000)} 秒没有结束` })

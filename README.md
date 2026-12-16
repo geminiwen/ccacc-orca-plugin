@@ -16,9 +16,12 @@ selected.
 Pressing **确认切换** runs these steps in order:
 
 0. **Checks that refuse the switch before anything is closed.** The switch does not start when:
-   - the logged-in account cannot be identified: no email and no account id in
-     `~/.claude.json` `oauthAccount`, in ccacc's backup `~/.claude/accounts/<active>.json`, or in
-     `ccacc list --json`. Without them the handoff files could not be cleaned;
+   - another switch is still running, in this worker or in one Orca restarted since: a lock file
+     beside the handoff folder (`/tmp/ccacc-handoff.lock`) records the worker's and the ccacc
+     process's pids, and counts as held while either lives;
+   - the logged-in account's email or account id is unknown: both must be in `~/.claude.json`
+     `oauthAccount` or in ccacc's backup `~/.claude/accounts/<active>.json`. Without them the handoff
+     files could not be cleaned;
    - Orca starts Claude under an Orca-managed account instead of the system default login
      (`orca account list --agent claude --json` names an active account), or that cannot be read.
      ccacc only swaps the system default login, so new sessions would not use the new account;
@@ -28,7 +31,9 @@ Pressing **确认切换** runs these steps in order:
 1. **Snapshot.** The plugin lists every local workspace (`workspace.list`) and its agents
    (`agents.list`), and keeps the Claude sessions that have a session id. Each one is a running
    terminal pane, a sleeping terminal pane or an Orca chat tab (see "How sessions are classified").
-   SSH and paired-host workspaces are skipped: ccacc only acts on this Mac.
+   SSH and paired-host workspaces are skipped: ccacc only acts on this Mac. Right before ccacc runs,
+   the plugin takes the snapshot again and writes handoffs for any session that opened meanwhile
+   (up to three more times); if new sessions keep appearing it refuses the switch.
 2. **Handoff files.** For each session it reads the transcript
    `~/.claude/projects/*/<sessionId>.jsonl` and writes a sanitized markdown copy to
    `/tmp/ccacc-handoff/<sessionId>.md` (folder mode 700, file mode 600). This happens before the
@@ -115,14 +120,17 @@ and `NO_COLOR=1`, and no stdin.
   The output is built from an allowlist, so every other record type (session owner, API requests,
   attachments, cost state, …) and every metadata field (session id, uuids, request ids, message ids,
   version, entrypoint, cwd, …) never reaches it.
-- The old account's email, account id, organization id, display and full name and organization
-  name (from the transcript's own records, from `~/.claude.json` `oauthAccount`, from ccacc's backup
-  `~/.claude/accounts/<active>.json` and from `ccacc list --json`) are replaced with
-  `[old-account-email]`, `[old-account-id]`, `[old-org-id]`, `[old-account-name]` and
-  `[old-org-name]`, and the old session id with `[old-session-id]`. Matching ignores case and also
-  covers URL-encoded forms (`%40`) and UUIDs written without hyphens; names match only as whole
-  words, so a name like "Max" does not touch "maximum". This happens before anything is shortened,
-  so a cut never leaves part of one. Other UUIDs are kept.
+- The old account's email, account id and organization id are replaced with
+  `[old-account-email]`, `[old-account-id]` and `[old-org-id]`, and the old session id with
+  `[old-session-id]`. They come from `~/.claude.json` `oauthAccount`, ccacc's backup
+  `~/.claude/accounts/<active>.json` and the transcript's own `session-owner` records; no other field
+  of the transcript is read as identity. Matching ignores case and also covers URL-encoded forms
+  (`%40`) and UUIDs written without hyphens. It happens before anything is shortened, so a cut never
+  leaves part of one, and it never touches a placeholder, so running it twice changes nothing.
+  Other UUIDs are kept.
+- Names are **not** replaced: the login's display name, full name and organization name stay in
+  the text. Replacing them broke code and commands (a name like "Max" or "Will" turned up inside
+  `Math.max(a, b)`).
 - Only the newest ~100 KB of conversation is kept, cut at a message boundary, with
   `(earlier conversation omitted)` where it was cut.
 
@@ -130,8 +138,8 @@ and `NO_COLOR=1`, and no stdin.
 
 - The new session sees a summary-free transcript excerpt, not the old session's real state: open
   todo lists, plan mode, background shells and subagent transcripts are not carried over.
-- Identifiers split across lines, escaped in other ways (for example inside a JSON string with
-  `\u` escapes), or nicknames that differ from the login's names are not replaced.
+- Identifiers split across lines or escaped in other ways (for example inside a JSON string with
+  `\u` escapes) are not replaced, and names are never replaced (see above).
 - The handoff file name and the new session's first prompt contain the old session id.
 - Sessions whose transcript is missing or found twice, and sessions on SSH or paired hosts, are not
   handed over; the result lists the local ones.

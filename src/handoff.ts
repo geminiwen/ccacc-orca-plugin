@@ -12,10 +12,6 @@ export interface OldIdentity {
   emails: readonly string[]
   accountIds: readonly string[]
   orgIds: readonly string[]
-  /** The login's display and full names (`oauthAccount.displayName`, `fullName`). */
-  names?: readonly string[]
-  /** `oauthAccount.organizationName`. */
-  orgNames?: readonly string[]
 }
 
 export interface HandoffOptions {
@@ -35,8 +31,8 @@ export const PLACEHOLDER_EMAIL = '[old-account-email]'
 export const PLACEHOLDER_ACCOUNT = '[old-account-id]'
 export const PLACEHOLDER_ORG = '[old-org-id]'
 export const PLACEHOLDER_SESSION = '[old-session-id]'
-export const PLACEHOLDER_NAME = '[old-account-name]'
-export const PLACEHOLDER_ORG_NAME = '[old-org-name]'
+/** Matches any placeholder above; redaction never looks inside one. */
+const PLACEHOLDER_PATTERN = '\\[old-(?:account-email|account-id|org-id|session-id)\\]'
 
 export const OMITTED_NOTE = '(earlier conversation omitted)'
 
@@ -73,50 +69,25 @@ export function parseTranscript(text: string): JsonObject[] {
 }
 
 /**
- * The account identifiers the transcript itself records (Claude Code's session-owner records carry
- * `accountUuid` and `organizationUuid`; some carry an `emailAddress`). Read from any record,
- * at any depth, so a new record shape still contributes its ids.
+ * The account ids Claude Code's `session-owner` records state: their top-level `accountUuid`,
+ * `organizationUuid` and `emailAddress`. Nothing else in the transcript is read as identity, so a
+ * tool result's `email` or `displayName` field never becomes a word to scrub.
  */
 export function identifiersInTranscript(records: readonly JsonObject[]): {
   accountIds: string[]
   orgIds: string[]
   emails: string[]
-  names: string[]
-  orgNames: string[]
 } {
   const accountIds = new Set<string>()
   const orgIds = new Set<string>()
   const emails = new Set<string>()
-  const names = new Set<string>()
-  const orgNames = new Set<string>()
-  const visit = (value: Json, depth: number): void => {
-    if (depth > 8) return
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item, depth + 1)
-      return
-    }
-    if (!isObject(value)) return
-    for (const [key, child] of Object.entries(value)) {
-      if (typeof child === 'string' && child) {
-        if (key === 'accountUuid') accountIds.add(child)
-        else if (key === 'organizationUuid') orgIds.add(child)
-        else if (key === 'emailAddress' || key === 'email') emails.add(child)
-        else if (key === 'displayName' || key === 'fullName') names.add(child)
-        else if (key === 'organizationName') orgNames.add(child)
-      } else if (key !== 'message') {
-        // Conversation bodies are not identity sources: an email someone typed is not the account's.
-        visit(child, depth + 1)
-      }
-    }
+  for (const record of records) {
+    if (record.type !== 'session-owner') continue
+    if (typeof record.accountUuid === 'string' && record.accountUuid) accountIds.add(record.accountUuid)
+    if (typeof record.organizationUuid === 'string' && record.organizationUuid) orgIds.add(record.organizationUuid)
+    if (typeof record.emailAddress === 'string' && record.emailAddress) emails.add(record.emailAddress)
   }
-  for (const record of records) visit(record, 0)
-  return {
-    accountIds: [...accountIds],
-    orgIds: [...orgIds],
-    emails: [...emails],
-    names: [...names],
-    orgNames: [...orgNames]
-  }
+  return { accountIds: [...accountIds], orgIds: [...orgIds], emails: [...emails] }
 }
 
 function escapeRegExp(text: string): string {
@@ -138,31 +109,24 @@ export function variants(value: string): string[] {
   return [...out]
 }
 
-// Names are matched as whole words against Latin letters and digits, so a name such as "Max" never
-// eats "Math.max" or "maximum", while a CJK name next to other CJK text is still replaced.
-const WORD_BEFORE = '(?<![A-Za-z0-9_])'
-const WORD_AFTER = '(?![A-Za-z0-9_])'
-
 /**
  * Replaces every identifier (in every spelling `variants` gives) with its placeholder, ignoring
- * case. Longest first, so no id hides in another.
+ * case. Longest first, so no id hides in another. Idempotent: text already inside a placeholder is
+ * matched as that placeholder first and left as it is, so a second pass changes nothing.
  */
 export function makeRedactor(identity: OldIdentity): (text: string) => string {
-  const pairs: { value: string; placeholder: string; word: boolean }[] = []
-  const add = (values: readonly string[] | undefined, placeholder: string, word = false): void => {
-    for (const value of values ?? []) {
+  const pairs: { value: string; placeholder: string }[] = []
+  const add = (values: readonly string[], placeholder: string): void => {
+    for (const value of values) {
       const trimmed = value.trim()
-      // Names are word-bounded, so a two-character name (common in Chinese) is safe to match.
-      if (trimmed.length < (word ? 2 : 3)) continue
-      for (const spelling of variants(trimmed)) pairs.push({ value: spelling, placeholder, word })
+      if (trimmed.length < 3) continue
+      for (const spelling of variants(trimmed)) pairs.push({ value: spelling, placeholder })
     }
   }
   add(identity.emails, PLACEHOLDER_EMAIL)
   add(identity.accountIds, PLACEHOLDER_ACCOUNT)
   add(identity.orgIds, PLACEHOLDER_ORG)
   add([identity.sessionId], PLACEHOLDER_SESSION)
-  add(identity.orgNames, PLACEHOLDER_ORG_NAME, true)
-  add(identity.names, PLACEHOLDER_NAME, true)
   pairs.sort((a, b) => b.value.length - a.value.length)
   if (pairs.length === 0) return (text) => text
   const byLower = new Map<string, string>()
@@ -170,12 +134,13 @@ export function makeRedactor(identity: OldIdentity): (text: string) => string {
     if (!byLower.has(pair.value.toLowerCase())) byLower.set(pair.value.toLowerCase(), pair.placeholder)
   }
   const pattern = new RegExp(
-    pairs
-      .map(({ value, word }) => (word ? `${WORD_BEFORE}${escapeRegExp(value)}${WORD_AFTER}` : escapeRegExp(value)))
-      .join('|'),
-    'giu'
+    `(${PLACEHOLDER_PATTERN})|${pairs.map(({ value }) => escapeRegExp(value)).join('|')}`,
+    'gi'
   )
-  return (text) => text.replace(pattern, (match) => byLower.get(match.toLowerCase()) ?? match)
+  return (text) =>
+    text.replace(pattern, (match, placeholder: string | undefined) =>
+      placeholder ? placeholder : (byLower.get(match.toLowerCase()) ?? match)
+    )
 }
 
 const encoder = new TextEncoder()
@@ -338,16 +303,15 @@ export function buildHandoff(
     sessionId: identity.sessionId,
     emails: [...identity.emails, ...found.emails],
     accountIds: [...identity.accountIds, ...found.accountIds],
-    orgIds: [...identity.orgIds, ...found.orgIds],
-    names: [...(identity.names ?? []), ...found.names],
-    orgNames: [...(identity.orgNames ?? []), ...found.orgNames]
+    orgIds: [...identity.orgIds, ...found.orgIds]
   })
   const chunks = conversationChunks(records, redact, options)
   const { kept, omitted } = keepNewest(
     chunks,
     options.maxConversationBytes ?? DEFAULT_MAX_CONVERSATION_BYTES
   )
+  // Every copied string was redacted before it was cut; the joins add only fixed text. No final
+  // pass over the whole body: it could only grow already-capped tool results.
   const body = [HANDOFF_HEADER, ...(omitted ? [OMITTED_NOTE] : []), ...kept].join('\n\n')
-  // A last pass over everything: the header is fixed text, but this keeps the guarantee simple.
-  return { markdown: `${redact(body)}\n`, messages: kept.length, omitted }
+  return { markdown: `${body}\n`, messages: kept.length, omitted }
 }

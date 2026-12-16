@@ -5,6 +5,7 @@ import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promis
 import { join } from 'node:path'
 import { buildHandoff, type OldIdentity } from './handoff.ts'
 import type { Account, SessionNote, SwitchResult } from './protocol.ts'
+import { acquireLock } from './lock.ts'
 import { failureText, stripAnsi, type Runner } from './run.ts'
 
 export interface HostCaller {
@@ -20,6 +21,8 @@ export interface SwitchDeps {
   /** Claude Code's config folder: `projects/` and (beside it, or inside with CLAUDE_CONFIG_DIR) `.claude.json`. */
   claudeDir: string
   claudeJsonPath: string
+  /** The cross-process switch lock (see lock.ts). */
+  lockPath: string
   progress(step: string): void
   log(message: string): void
 }
@@ -151,7 +154,19 @@ export async function findTranscripts(claudeDir: string, sessionId: string): Pro
  */
 export function transcriptEntrypoint(text: string): string | null {
   let last: string | null = null
-  for (const match of text.matchAll(/"entrypoint"\s*:\s*"([^"]+)"/g)) last = match[1]!
+  for (const line of text.split('\n')) {
+    // Only a record's own top-level field: a tool input or result can quote an "entrypoint" too.
+    if (!line.includes('"entrypoint"')) continue
+    try {
+      const record = JSON.parse(line) as unknown
+      if (typeof record === 'object' && record !== null && !Array.isArray(record)) {
+        const value = (record as { entrypoint?: unknown }).entrypoint
+        if (typeof value === 'string' && value) last = value
+      }
+    } catch {
+      // a torn line
+    }
+  }
   return last
 }
 
@@ -174,7 +189,7 @@ export class RefusedError extends Error {}
  */
 export async function snapshotSessions(
   deps: Pick<SwitchDeps, 'host' | 'claudeDir'>
-): Promise<{ sessions: SnapshotSession[]; skipped: SessionNote[] }> {
+): Promise<{ sessions: SnapshotSession[]; skipped: SessionNote[]; skippedIds: string[] }> {
   const listed = (await deps.host.call('workspace.list', {})) as { workspaces: WorkspaceRow[]; truncated?: boolean }
   if (listed.truncated) {
     throw new RefusedError('Orca 的工作区列表被截断了，没法确认所有 Claude 会话都能接上，所以没有切换')
@@ -207,6 +222,7 @@ export async function snapshotSessions(
 
   const sessions: SnapshotSession[] = []
   const skipped: SessionNote[] = []
+  const skippedIds: string[] = []
   const seen = new Set<string>()
   for (const { workspace, agents } of rowsByWorkspace) {
     // Live panes first, so a session shown twice keeps its running pane.
@@ -218,11 +234,13 @@ export async function snapshotSessions(
       seen.add(sessionId)
       const title = agent.title?.trim() || 'Claude'
       if (!SESSION_ID.test(sessionId)) {
+        skippedIds.push(sessionId)
         skipped.push({ title, workspace: workspace.name, reason: '会话 ID 格式不认识' })
         continue
       }
       const transcripts = await findTranscripts(deps.claudeDir, sessionId)
       if (transcripts.length !== 1) {
+        skippedIds.push(sessionId)
         skipped.push({
           title,
           workspace: workspace.name,
@@ -248,23 +266,21 @@ export async function snapshotSessions(
       })
     }
   }
-  return { sessions, skipped }
+  return { sessions, skipped, skippedIds }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Identity and handoff files
 
-/** What a login's `oauthAccount` says about who it is. */
+/** What a login's `oauthAccount` says about which account it is. Names are not identity here. */
 export interface LoginIdentity {
   emails: string[]
   accountIds: string[]
   orgIds: string[]
-  names: string[]
-  orgNames: string[]
 }
 
 function emptyIdentity(): LoginIdentity {
-  return { emails: [], accountIds: [], orgIds: [], names: [], orgNames: [] }
+  return { emails: [], accountIds: [], orgIds: [] }
 }
 
 /** `oauthAccount` of a Claude config file (`.claude.json`, or ccacc's backup of it). Missing or unreadable: none. */
@@ -280,38 +296,22 @@ export async function readOauthAccount(path: string): Promise<LoginIdentity> {
     take('emailAddress', identity.emails)
     take('accountUuid', identity.accountIds)
     take('organizationUuid', identity.orgIds)
-    take('displayName', identity.names)
-    take('fullName', identity.names)
-    take('organizationName', identity.orgNames)
   } catch {
     // no file or not JSON
   }
   return identity
 }
 
-/** Everything known about the logged-in account: the live login, ccacc's backup of it, and ccacc's list. */
-export async function oldIdentity(
-  claudeJsonPath: string,
-  backupPath: string | null,
-  listedEmail: string | null
-): Promise<LoginIdentity> {
+/** The logged-in account: the live login merged with ccacc's backup of it. */
+export async function oldIdentity(claudeJsonPath: string, backupPath: string | null): Promise<LoginIdentity> {
   const merged = emptyIdentity()
   for (const part of [await readOauthAccount(claudeJsonPath), backupPath ? await readOauthAccount(backupPath) : emptyIdentity()]) {
     merged.emails.push(...part.emails)
     merged.accountIds.push(...part.accountIds)
     merged.orgIds.push(...part.orgIds)
-    merged.names.push(...part.names)
-    merged.orgNames.push(...part.orgNames)
   }
-  if (listedEmail) merged.emails.push(listedEmail)
   const unique = (values: string[]) => [...new Set(values)]
-  return {
-    emails: unique(merged.emails),
-    accountIds: unique(merged.accountIds),
-    orgIds: unique(merged.orgIds),
-    names: unique(merged.names),
-    orgNames: unique(merged.orgNames)
-  }
+  return { emails: unique(merged.emails), accountIds: unique(merged.accountIds), orgIds: unique(merged.orgIds) }
 }
 
 export function handoffPath(handoffDir: string, sessionId: string): string {
@@ -394,7 +394,30 @@ async function runOrca(deps: SwitchDeps, args: string[]): Promise<{ ok: true; an
 // ---------------------------------------------------------------------------------------------
 // The switch
 
+/** The message for a switch refused because another one holds the lock. */
+export function lockHeldMessage(holder: { pids: number[]; account: string }): string {
+  const who = holder.account ? `切换到 ${holder.account} 的` : '另一个'
+  const pids = holder.pids.length > 0 ? `（进程 ${holder.pids.join('、')}）` : ''
+  return `${who}切换还在进行${pids}，等它结束后再试`
+}
+
+/** Runs one switch while holding the cross-process lock; refuses when another switch holds it. */
 export async function performSwitch(deps: SwitchDeps, target: string): Promise<SwitchResult> {
+  const taken = await acquireLock(deps.lockPath, target)
+  if (!taken.ok) {
+    return { ok: false, account: target, error: lockHeldMessage(taken.holder), opened: 0, failures: [], leftOpen: [], finishedAt: Date.now() }
+  }
+  try {
+    return await switchLocked(deps, target, (pid) => taken.lock.addPid(pid))
+  } finally {
+    await taken.lock.release()
+  }
+}
+
+/** Snapshots taken before the kill: the first, plus up to this many re-checks for new sessions. */
+export const MAX_RESNAPSHOTS = 3
+
+async function switchLocked(deps: SwitchDeps, target: string, holdFor: (pid: number) => Promise<void>): Promise<SwitchResult> {
   const failures: SessionNote[] = []
   const leftOpen: SessionNote[] = []
   const done = (fields: Partial<SwitchResult>): SwitchResult => ({
@@ -421,16 +444,19 @@ export async function performSwitch(deps: SwitchDeps, target: string): Promise<S
   if (listed.active === target) {
     return done({ error: `${target} 已经是当前账号` })
   }
-  const activeEmail = listed.accounts.find((account) => account.name === listed.active)?.email ?? null
   const backup =
     listed.active && /^[^/\\]+$/.test(listed.active) && listed.active !== '.' && listed.active !== '..'
       ? join(deps.claudeDir, 'accounts', `${listed.active}.json`)
       : null
-  const identityBase = await oldIdentity(deps.claudeJsonPath, backup, activeEmail)
-  // Never write a handoff without knowing what to scrub from it.
-  if (identityBase.emails.length === 0 && identityBase.accountIds.length === 0) {
+  const identityBase = await oldIdentity(deps.claudeJsonPath, backup)
+  // Never write a handoff without knowing what to scrub from it: both the email and the account id
+  // of the logged-in account must be known. The org id is scrubbed when any source has it.
+  if (identityBase.emails.length === 0 || identityBase.accountIds.length === 0) {
+    const missing = [identityBase.emails.length === 0 ? '邮箱' : null, identityBase.accountIds.length === 0 ? '账号 ID' : null]
+      .filter(Boolean)
+      .join('和')
     return done({
-      error: '读不到当前登录账号的邮箱或账号 ID（~/.claude.json 和 ccacc 的备份里都没有），没法保证交接文件不带旧账号信息，所以没有切换'
+      error: `读不到当前登录账号的${missing}（~/.claude.json 和 ccacc 的备份 ~/.claude/accounts/${listed.active ?? '?'}.json 里都没有），没法保证交接文件不带旧账号信息，所以没有切换`
     })
   }
 
@@ -441,36 +467,61 @@ export async function performSwitch(deps: SwitchDeps, target: string): Promise<S
     return done({ error: (error as Error).message })
   }
 
-  // 1. Snapshot, before the kill: Orca stops listing the sessions once their processes end.
-  deps.progress('记录正在打开的 Claude 会话')
-  let snapshot: Awaited<ReturnType<typeof snapshotSessions>>
-  try {
-    snapshot = await snapshotSessions(deps)
-  } catch (error) {
-    if (error instanceof RefusedError) return done({ error: error.message })
-    return done({ error: `读取 Orca 里的会话失败，所以没有切换：${(error as Error).message}` })
-  }
-  failures.push(...snapshot.skipped)
-
-  // 2. Handoff files, before the switch moves the old account's history away.
-  deps.progress(`整理 ${snapshot.sessions.length} 个会话的交接文件`)
-  const ready: { session: SnapshotSession; path: string }[] = []
-  for (const session of snapshot.sessions) {
-    const path = handoffPath(deps.handoffDir, session.sessionId)
+  // 1–2. Snapshot and handoff files, before the kill: Orca stops listing the sessions once their
+  // processes end, and the switch moves the old account's history away. A session opened while this
+  // runs would be killed without a handoff, so snapshot again until nothing new appears.
+  let snapshot: Awaited<ReturnType<typeof snapshotSessions>> | null = null
+  let ready: { session: SnapshotSession; path: string }[] = []
+  let writeFailures: SessionNote[] = []
+  let seen: Set<string> | null = null
+  let settled = false
+  for (let round = 0; round <= MAX_RESNAPSHOTS; round++) {
+    deps.progress(round === 0 ? '记录正在打开的 Claude 会话' : '再确认一次有没有新开的 Claude 会话')
     try {
-      const text = await readFile(session.transcriptPath, 'utf8')
-      const identity: OldIdentity = { sessionId: session.sessionId, ...identityBase }
-      const { markdown } = buildHandoff(text, identity)
-      await writePrivate(deps.handoffDir, path, markdown)
-      ready.push({ session, path })
+      snapshot = await snapshotSessions(deps)
     } catch (error) {
-      failures.push({ title: session.title, workspace: session.workspaceName, reason: `写交接文件失败：${(error as Error).message}` })
+      if (error instanceof RefusedError) return done({ error: error.message })
+      return done({ error: `读取 Orca 里的会话失败，所以没有切换：${(error as Error).message}` })
     }
+    // Sessions without a transcript count too: a session that keeps appearing must stop the switch.
+    const ids = new Set([...snapshot.sessions.map((session) => session.sessionId), ...snapshot.skippedIds])
+    const fresh = seen === null ? [...ids] : [...ids].filter((id) => !seen!.has(id))
+    // Every round rewrites every handoff, so the files hold what was said right before the kill.
+    deps.progress(`整理 ${snapshot.sessions.length} 个会话的交接文件`)
+    ready = []
+    writeFailures = []
+    for (const session of snapshot.sessions) {
+      const path = handoffPath(deps.handoffDir, session.sessionId)
+      try {
+        const text = await readFile(session.transcriptPath, 'utf8')
+        const identity: OldIdentity = { sessionId: session.sessionId, ...identityBase }
+        const { markdown } = buildHandoff(text, identity)
+        await writePrivate(deps.handoffDir, path, markdown)
+        ready.push({ session, path })
+      } catch (error) {
+        writeFailures.push({ title: session.title, workspace: session.workspaceName, reason: `写交接文件失败：${(error as Error).message}` })
+      }
+    }
+    if (seen !== null && fresh.length === 0) {
+      settled = true
+      break
+    }
+    seen = new Set([...(seen ?? []), ...ids])
   }
+  if (!settled || !snapshot) {
+    return done({
+      error: `切换前反复检查，一直有新的 Claude 会话打开（检查了 ${MAX_RESNAPSHOTS + 1} 次），所以没有切换。请等会话都开好后再试。`
+    })
+  }
+  failures.push(...snapshot.skipped, ...writeFailures)
 
   // 3. The switch itself. Never aborted midway: it kills Claude and moves files.
   deps.progress(`切换到 ${target}（会关闭本机所有 Claude 进程）`)
-  const use = await deps.run(deps.ccaccPath, ['use', target, '--close-claude'], { timeoutMs: CCACC_USE_TIMEOUT_MS })
+  const use = await deps.run(deps.ccaccPath, ['use', target, '--close-claude'], {
+    timeoutMs: CCACC_USE_TIMEOUT_MS,
+    // A worker restart leaves ccacc running: its pid keeps the lock held until it ends.
+    onSpawn: (pid) => void holdFor(pid).catch(() => {})
+  })
   if (use.failure || use.code !== 0) {
     return done({ error: `ccacc use 失败：${failureText(use)}` })
   }

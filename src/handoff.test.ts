@@ -200,44 +200,65 @@ test('a newest message larger than the cap keeps its end', () => {
   assert.ok(!markdown.includes('START'))
 })
 
-test('names, org names and other spellings of the ids are scrubbed', () => {
-  const redact = makeRedactor({
-    sessionId: SESSION,
-    emails: [EMAIL],
-    accountIds: [ACCOUNT],
-    orgIds: [ORG],
-    names: ['Pat Example', 'patex', '张三'],
-    orgNames: ['Example Widgets Org']
-  })
+test('other spellings of the ids are scrubbed; names are not', () => {
+  const redact = makeRedactor({ sessionId: SESSION, emails: [EMAIL], accountIds: [ACCOUNT], orgIds: [ORG] })
   const out = redact(
     [
-      `Signed in as Pat Example (PATEX) at Example Widgets Org.`,
-      `张三你好`,
       `mailto:${encodeURIComponent(EMAIL)} or ${EMAIL.replace('@', '%40').toUpperCase()}`,
       `ids ${ACCOUNT.replace(/-/g, '')} ${ORG.replace(/-/g, '').toUpperCase()} ${SESSION.replace(/-/g, '')}`,
-      // A name is a whole word: these stay.
-      'patexample patex_tool Math.patexx'
+      'Math.max(a, b); Will Example; git worktree list'
     ].join('\n')
   )
   assert.equal(
     out,
     [
-      'Signed in as [old-account-name] ([old-account-name]) at [old-org-name].',
-      '[old-account-name]你好',
       'mailto:[old-account-email] or [old-account-email]',
       'ids [old-account-id] [old-org-id] [old-session-id]',
-      'patexample patex_tool Math.patexx'
+      'Math.max(a, b); Will Example; git worktree list'
     ].join('\n')
   )
 })
 
-test('names in the transcript\'s own records are scrubbed', () => {
+test('only session-owner records are identity sources', () => {
   const lines = [
-    JSON.stringify({ type: 'session-owner', oauthAccount: { displayName: 'Quinn Sample', organizationName: 'Sample Org' } }),
-    JSON.stringify(meta({ type: 'user', message: { role: 'user', content: 'Hi, Quinn Sample from Sample Org here.' } }))
+    JSON.stringify({ type: 'session-owner', accountUuid: ACCOUNT, organizationUuid: ORG, emailAddress: EMAIL }),
+    // A tool result's own `email` / `displayName` / `accountUuid` fields are conversation, not identity.
+    JSON.stringify(
+      meta({
+        type: 'user',
+        toolUseResult: { displayName: 'git', email: 'teammate@example.test', accountUuid: OTHER_UUID },
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 't', content: `git worktree list by teammate@example.test ${OTHER_UUID} owner ${ACCOUNT} ${ORG} ${EMAIL}` }]
+        }
+      })
+    )
   ]
-  const { markdown } = buildHandoff(lines.join('\n'), { sessionId: SESSION, emails: [EMAIL], accountIds: [], orgIds: [] })
-  assert.ok(markdown.includes('Hi, [old-account-name] from [old-org-name] here.'))
+  const { markdown } = buildHandoff(lines.join('\n'), { sessionId: SESSION, emails: [], accountIds: [], orgIds: [] })
+  assert.ok(markdown.includes(`git worktree list by teammate@example.test ${OTHER_UUID} owner [old-account-id] [old-org-id] [old-account-email]`))
+})
+
+test('redaction never rewrites placeholders, so a second pass changes nothing', () => {
+  // Ids that also occur inside the placeholder words.
+  const redact = makeRedactor({ sessionId: 'account', emails: ['email'], accountIds: ['old-org'], orgIds: [] })
+  const once = redact('[old-account-email] [old-org-id] account email old-org')
+  assert.equal(once, '[old-account-email] [old-org-id] [old-session-id] [old-account-email] [old-account-id]')
+  assert.equal(redact(once), once)
+  const { markdown } = buildHandoff(fixture(), identity)
+  const full = makeRedactor(identity)
+  assert.equal(full(markdown), markdown)
+})
+
+test('a tool result stays within 2 KB when placeholders are longer than the ids they replace', () => {
+  const short = 'a@b.io'
+  const line = JSON.stringify(
+    meta({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: `${short} `.repeat(1000) }] } })
+  )
+  const { markdown } = buildHandoff(line, { sessionId: SESSION, emails: [short], accountIds: [], orgIds: [] })
+  const result = /\*\*Tool result\*\*\n\n(`+)\n([\s\S]*?)\n\1/.exec(markdown)
+  assert.ok(result)
+  assert.ok(byteLength(result[2]!) <= 2048, `${byteLength(result[2]!)} bytes`)
+  assert.ok(!result[2]!.includes(short))
 })
 
 test('the tool-result cap includes the cut note', () => {
