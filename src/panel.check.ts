@@ -7,11 +7,31 @@ const accounts = [
   { name: 'home', email: 'new@example.test', plan: 'Pro', weeklyResetAt: 1797100000, loginExpiresAt: 1799000000, active: false }
 ]
 const idle = { running: false, account: null, startedAt: null, step: null, result: null }
+const working = {
+  agents: [
+    { title: 'Fix login', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' },
+    { title: 'Docs chat', workspace: 'wt-two', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
+  ]
+}
 const running = { running: true, account: 'home', startedAt: 1, step: '整理 3 个会话的交接文件', result: null }
 
 export default defineCheck({
   accounts: {
     requests: { 'ccacc.list': { ok: true, active: 'work', accounts, busy: false }, 'ccacc.state': idle }
+  },
+  working: {
+    requests: { 'ccacc.list': { ok: true, active: 'work', accounts, busy: false }, 'ccacc.state': idle, 'ccacc.working': working }
+  },
+  missing: {
+    requests: {
+      'ccacc.list': {
+        ok: false,
+        missing: true,
+        error: '在 ~/.local/bin/ccacc 没有找到 ccacc。请先安装 ccacc 1.3.3 或更新版本（https://github.com/geminiwen/ccacc），装在别处的话在插件设置里改「ccacc 路径」。',
+        busy: false
+      },
+      'ccacc.state': idle
+    }
   },
   busy: {
     requests: { 'ccacc.list': { ok: true, active: 'work', accounts, busy: true }, 'ccacc.state': running }

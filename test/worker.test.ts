@@ -1,5 +1,5 @@
 // The real worker over a mock host, running fake ccacc and orca scripts as child processes.
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import * as main from '../src/worker.ts'
@@ -54,13 +54,81 @@ test('a missing ccacc is an error answer, not a throw', async () => {
   const worker = await mountWorker(main, { host })
   const answer = await worker.request('ccacc.list')
   assert.equal(answer.ok, false)
+  if (!answer.ok) {
+    assert.equal(answer.missing, true)
+    assert.match(answer.error, /没有找到 ccacc。请先安装 ccacc/)
+  }
+  await worker.deactivate()
+})
+
+const WORKING = {
+  ...AGENTS,
+  'identity:fake-two': {
+    agents: [
+      { terminalId: null, title: 'Chat about docs', agent: 'claude', state: 'blocked', stateStartedAt: 1, sessionId: '30000000-0000-4000-8000-000000000003' },
+      { terminalId: null, title: 'Lost one', agent: 'claude', state: 'waiting', stateStartedAt: 1, sessionId: '40000000-0000-4000-8000-000000000004' }
+    ]
+  }
+}
+
+function workingHost() {
+  const { host, clis } = setup()
+  const working = mockHost({
+    settings: host.data().settings as Record<string, string>,
+    results: {
+      'workspace.list': () => WORKSPACES,
+      'agents.list': (params: { workspaceId: string }) => WORKING[params.workspaceId as keyof typeof WORKING],
+      'terminal.focus': () => ({ focused: true }),
+      'workspace.open': () => ({ opened: true })
+    }
+  })
+  return { host: working, clis }
+}
+
+test('lists local Claude agents that are working or blocked, not codex, waiting, done or remote ones', async () => {
+  const worker = await mountWorker(main, { host: workingHost().host })
+  const { agents } = await worker.request('ccacc.working')
+  assert.deepEqual(agents, [
+    { title: 'Fix login', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' },
+    { title: 'Chat about docs', workspace: 'wt-two', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
+  ])
+  await worker.deactivate()
+})
+
+test('focus: a pane by terminal.focus, a chat by workspace.open', async () => {
+  const { host } = workingHost()
+  const worker = await mountWorker(main, { host })
+  assert.deepEqual(await worker.request('ccacc.focus', { workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running' }), { ok: true })
+  assert.deepEqual(await worker.request('ccacc.focus', { workspaceId: 'identity:fake-two', terminalId: null }), { ok: true })
+  assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'term_running' }])
+  assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'identity:fake-two' }])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('switch: refuses while Claude agents work, unless forced', async () => {
+  const { host, clis } = workingHost()
+  const worker = await mountWorker(main, { host })
+  const refused = await worker.request('ccacc.switch', { name: 'home' })
+  assert.equal(refused.started, false)
+  if (!refused.started) {
+    assert.match(refused.reason, /有 2 个 Claude 正在工作/)
+    assert.deepEqual(
+      refused.working?.map((a) => a.title),
+      ['Fix login', 'Chat about docs']
+    )
+  }
+  // Nothing ran: no ccacc use, and the state is idle.
+  assert.equal((await worker.request('ccacc.state')).running, false)
+  assert.deepEqual(worker.posts, [])
+  assert.ok(!existsSync(clis.log) || !readFileSync(clis.log, 'utf8').includes('ccacc use'))
   await worker.deactivate()
 })
 
 test('switch: runs ccacc use, opens new sessions with the orca CLI, closes the running pane, notifies', async () => {
   const { clis, host } = setup()
   const worker = await mountWorker(main, { host })
-  assert.deepEqual(await worker.request('ccacc.switch', { name: 'home' }), { started: true })
+  assert.deepEqual(await worker.request('ccacc.switch', { name: 'home', force: true }), { started: true })
   const result = await finished(worker)
   assert.equal(result.ok, true)
   assert.equal(result.opened, 3)
@@ -88,7 +156,7 @@ test('switch: a failing ccacc use launches nothing and reports the error', async
   const { clis, host } = setup()
   writeFileSync(join(clis.log, '..', 'fail-use'), '')
   const worker = await mountWorker(main, { host })
-  await worker.request('ccacc.switch', { name: 'home' })
+  await worker.request('ccacc.switch', { name: 'home', force: true })
   const result = await finished(worker)
   assert.equal(result.ok, false)
   assert.equal(result.error, 'ccacc use 失败：ccacc: no such account')
@@ -122,7 +190,7 @@ test('a switch cut short by a worker restart is reported as interrupted, never a
 test('while a switch runs, state says running', async () => {
   const { host } = setup()
   const worker = await mountWorker(main, { host })
-  await worker.request('ccacc.switch', { name: 'home' })
+  await worker.request('ccacc.switch', { name: 'home', force: true })
   const during = await worker.request('ccacc.state')
   assert.equal(during.running, true)
   assert.equal(during.account, 'home')
@@ -148,7 +216,7 @@ test('a switch held by another (restarted-away) process shows as running and blo
     assert.equal(state.running, true)
     assert.equal(state.account, 'home')
     assert.equal((await worker.request('ccacc.list')).busy, true)
-    const answer = await worker.request('ccacc.switch', { name: 'home' })
+    const answer = await worker.request('ccacc.switch', { name: 'home', force: true })
     assert.equal(answer.started, false)
     if (!answer.started) assert.match(answer.reason, /切换到 home 的切换还在进行/)
     sleeper.kill('SIGKILL')

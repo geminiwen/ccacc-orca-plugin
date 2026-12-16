@@ -3,10 +3,11 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { ListAnswer, SwitchAnswer, SwitchResult, SwitchState } from './protocol.ts'
+import type { FocusAnswer, ListAnswer, SwitchAnswer, SwitchResult, SwitchState } from './protocol.ts'
 import { expandHome, runProcess } from './run.ts'
 import { liveLock } from './lock.ts'
 import { listAccounts, lockHeldMessage, performSwitch, summarize } from './switch.ts'
+import { listWorkingAgents } from './working.ts'
 
 export const DEFAULT_CCACC_PATH = '~/.local/bin/ccacc'
 export const DEFAULT_HANDOFF_DIR = '/tmp/ccacc-handoff'
@@ -128,6 +129,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     const busy = running !== null || (await heldBySomeoneElse().catch(() => null)) !== null
     try {
       const { ccaccPath } = await settings()
+      if (!existsSync(ccaccPath)) {
+        return {
+          ok: false,
+          missing: true,
+          error: `在 ${ccaccPath} 没有找到 ccacc。请先安装 ccacc 1.3.3 或更新版本（https://github.com/geminiwen/ccacc），装在别处的话在插件设置里改「ccacc 路径」。`,
+          busy
+        }
+      }
       const listed = await listAccounts(runProcess, ccaccPath)
       return { ok: true, active: listed.active, accounts: listed.accounts, busy }
     } catch (error) {
@@ -137,8 +146,41 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('ccacc.state', () => currentState())
 
-  orca.panels.handle('ccacc.switch', async ({ name }): Promise<SwitchAnswer> => {
+  const host = orca.host as unknown as { call(method: string, params?: unknown): Promise<unknown> }
+
+  orca.panels.handle('ccacc.working', async () => ({ agents: await listWorkingAgents(host) }))
+
+  orca.panels.handle('ccacc.focus', async ({ workspaceId, terminalId }): Promise<FocusAnswer> => {
+    try {
+      if (typeof terminalId === 'string' && terminalId) {
+        await host.call('terminal.focus', { terminalId })
+      } else if (typeof workspaceId === 'string' && workspaceId) {
+        await host.call('workspace.open', { workspaceId })
+      } else {
+        return { ok: false, reason: '不知道它在哪个工作区' }
+      }
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, reason: `没能打开它：${(error as Error).message}` }
+    }
+  })
+
+  orca.panels.handle('ccacc.switch', async ({ name, force }): Promise<SwitchAnswer> => {
     if (typeof name !== 'string' || !name) return { started: false, reason: '没有选账号' }
+    if (running) return { started: false, reason: '已经有一次切换在进行' }
+    // Checked now, not from what the panel last showed: a switch would interrupt these agents, so
+    // it goes ahead only when the person has seen them and pressed again (force).
+    if (force !== true) {
+      let working
+      try {
+        working = await listWorkingAgents(host)
+      } catch (error) {
+        return { started: false, reason: `读不到 Orca 的 agent 列表，没有切换：${(error as Error).message}` }
+      }
+      if (working.length > 0) {
+        return { started: false, reason: `有 ${working.length} 个 Claude 正在工作，切换会打断它们`, working }
+      }
+    }
     const config = await settings()
     // Checked after the last await, so two quick presses never start two switches.
     if (running) return { started: false, reason: '已经有一次切换在进行' }
@@ -153,7 +195,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const saved = save({ running: true, account: name, startedAt, result: null })
     current.job = performSwitch(
       {
-        host: orca.host as unknown as { call(method: string, params?: unknown): Promise<unknown> },
+        host,
         run: runProcess,
         ccaccPath: config.ccaccPath,
         orcaPath: config.orcaPath,

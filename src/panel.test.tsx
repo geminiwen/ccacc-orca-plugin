@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panelModule from './panel'
-import type { ListAnswer, SwitchResult, SwitchState } from './protocol.ts'
+import type { ListAnswer, SwitchResult, SwitchState, WorkingAgent } from './protocol.ts'
 
 const LIST: ListAnswer = {
   ok: true,
@@ -32,12 +32,19 @@ function host(list: ListAnswer | (() => ListAnswer), extra: Record<string, unkno
       'ccacc.list': typeof list === 'function' ? list : () => list,
       'ccacc.state': () => IDLE,
       'ccacc.switch': () => ({ started: true }),
+      'ccacc.working': () => ({ agents: [] }),
+      'ccacc.focus': () => ({ ok: true }),
       ...extra
     }
   })
 }
 
 const switchButton = { role: 'button', text: '确认切换' } as const
+
+/** The titles of the Callouts drawn now. */
+function callouts(p: TestPanel): string[] {
+  return p.findAll({ type: 'Callout' }).map((c) => String(c.props.title))
+}
 
 /** The account details KeyValue as { label: value }. */
 function detailsOf(p: TestPanel): Record<string, unknown> {
@@ -165,4 +172,144 @@ test('empty and error states', async () => {
   assert.ok(panel.find({ text: /ccacc list 失败：not found/ }))
   await panel.press({ role: 'button', text: '重试' })
   assert.ok(panel.find(switchButton))
+})
+
+const PANE: WorkingAgent = { title: 'Fix login', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' }
+const CHAT: WorkingAgent = { title: 'Docs chat', workspace: 'wt-two', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
+
+test('lists the Claude agents that are working, each with a 查看 button', async () => {
+  panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents: [PANE, CHAT] }) }) })
+  assert.ok(callouts(panel).includes('有 2 个 Claude 正在工作'))
+  assert.ok(panel.find({ text: 'Fix login · wt-one · 正在工作' }))
+  assert.ok(panel.find({ text: 'Docs chat · wt-two · 等待确认' }))
+  assert.equal(panel.findAll({ role: 'button', text: '查看' }).length, 2)
+  // Only shown before the first press.
+  assert.equal(panel.find({ text: /再按一次/ }), null)
+  assert.ok(panel.find(switchButton))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('no list when no Claude is working', async () => {
+  panel = await mount(panelModule, { host: host(LIST) })
+  assert.ok(!callouts(panel).some((t) => /Claude 正在工作/.test(t)))
+})
+
+test('查看 focuses a pane by terminal and a chat by opening its workspace', async () => {
+  const focused: unknown[] = []
+  panel = await mount(panelModule, {
+    host: host(LIST, {
+      'ccacc.working': () => ({ agents: [PANE, CHAT] }),
+      'ccacc.focus': (input: unknown) => {
+        focused.push(input)
+        return { ok: true }
+      }
+    })
+  })
+  const buttons = panel.findAll({ role: 'button', text: '查看' })
+  await panel.press(buttons[0]!)
+  await panel.press(buttons[1]!)
+  assert.deepEqual(focused, [
+    { workspaceId: PANE.workspaceId, terminalId: 'term_running' },
+    { workspaceId: CHAT.workspaceId, terminalId: null }
+  ])
+})
+
+test('a failed 查看 is shown under the list', async () => {
+  panel = await mount(panelModule, {
+    host: host(LIST, {
+      'ccacc.working': () => ({ agents: [PANE] }),
+      'ccacc.focus': () => ({ ok: false, reason: '没能打开它：gone' })
+    })
+  })
+  await panel.press({ role: 'button', text: '查看' })
+  assert.ok(panel.find({ text: '没能打开它：gone' }))
+})
+
+test('confirm: with agents working, the first press only asks; 仍然切换 switches', async () => {
+  const switches: unknown[] = []
+  panel = await mount(panelModule, {
+    host: host(LIST, {
+      'ccacc.working': () => ({ agents: [] }),
+      'ccacc.switch': (input: { name: string; force?: boolean }) => {
+        switches.push(input)
+        return input.force ? { started: true } : { started: false, reason: '有 1 个 Claude 正在工作，切换会打断它们', working: [PANE] }
+      }
+    })
+  })
+  await panel.press(switchButton)
+  assert.deepEqual(switches, [{ name: 'home' }])
+  assert.ok(callouts(panel).includes('有 1 个 Claude 正在工作'))
+  assert.ok(panel.find({ text: 'Fix login · wt-one · 正在工作' }))
+  assert.ok(panel.find({ text: /再按一次「仍然切换」/ }))
+  const again = panel.find({ role: 'button', text: '仍然切换' })
+  assert.ok(again)
+  assert.equal(again.props.tone, 'accent')
+  assert.equal(again.props.variant, 'solid')
+  assert.equal(again.disabled, false)
+  assert.ok(!callouts(panel).includes('没有开始切换'))
+
+  await panel.press({ role: 'button', text: '仍然切换' })
+  assert.deepEqual(switches, [{ name: 'home' }, { name: 'home', force: true }])
+  assert.equal(panel.find(switchButton)?.disabled, true)
+})
+
+test('confirm: with no agent working, one press switches', async () => {
+  const switches: unknown[] = []
+  panel = await mount(panelModule, {
+    host: host(LIST, {
+      'ccacc.switch': (input: unknown) => {
+        switches.push(input)
+        return { started: true }
+      }
+    })
+  })
+  await panel.press(switchButton)
+  assert.deepEqual(switches, [{ name: 'home' }])
+  assert.equal(panel.find(switchButton)?.disabled, true)
+  assert.ok(!callouts(panel).some((t) => /Claude 正在工作/.test(t)))
+})
+
+test('the list follows agent.status.changed', async () => {
+  let agents: WorkingAgent[] = []
+  panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents }) }) })
+  assert.ok(!callouts(panel).some((t) => /Claude 正在工作/.test(t)))
+  agents = [PANE]
+  await panel.emit('agent.status.changed', {
+    workspaceId: 'repo1::/fake/wt-one',
+    paneKey: 'pane-1',
+    terminalId: 'term_running',
+    state: 'working',
+    receivedAt: 1
+  })
+  await panel.settled()
+  assert.ok(callouts(panel).includes('有 1 个 Claude 正在工作'))
+  agents = []
+  await panel.emit('agent.status.changed', {
+    workspaceId: 'repo1::/fake/wt-one',
+    paneKey: 'pane-1',
+    terminalId: 'term_running',
+    state: 'done',
+    receivedAt: 2
+  })
+  await panel.settled()
+  assert.ok(!callouts(panel).some((t) => /Claude 正在工作/.test(t)))
+})
+
+test('the refresh button reloads the working list', async () => {
+  let agents: WorkingAgent[] = []
+  panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents }) }) })
+  agents = [CHAT]
+  await panel.press({ label: '刷新账号列表' })
+  await panel.settled()
+  assert.ok(panel.find({ text: 'Docs chat · wt-two · 等待确认' }))
+})
+
+test('a missing ccacc says it is not installed', async () => {
+  panel = await mount(panelModule, {
+    host: host({ ok: false, missing: true, error: '在 ~/.local/bin/ccacc 没有找到 ccacc。请先安装 ccacc', busy: false })
+  })
+  assert.ok(callouts(panel).includes('没有安装 ccacc'))
+  assert.ok(panel.find({ text: /请先安装 ccacc/ }))
+  assert.ok(panel.find({ role: 'button', text: '重试' }))
 })

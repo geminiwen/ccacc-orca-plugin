@@ -13,7 +13,28 @@ expires, and a warning that switching closes every running Claude process on thi
 ones outside Orca. The button is disabled while a switch runs and when the current account is
 selected.
 
-Pressing **确认切换** runs these steps in order:
+If ccacc is not found at the configured path, the panel says so ("没有安装 ccacc") and points to
+ccacc's install page and the ccacc 路径 setting.
+
+### Claude agents still working
+
+A switch closes every Claude process, so a Claude agent in the middle of a turn would be cut off.
+The panel lists the Claude agents in local workspaces whose state is `working` or `blocked` (waiting
+for you to approve something) in a warning "有 N 个 Claude 正在工作": each row shows the title, the
+workspace and 正在工作 or 等待确认, with a **查看** button. 查看 focuses that agent's terminal pane
+(`terminal.focus`); an Orca chat tab has no terminal, so it opens the chat's workspace instead
+(`workspace.open`). Agents that are `waiting` or `done` are between turns and are not listed.
+
+The list is loaded when the panel opens, when you press the refresh button, and again whenever Orca
+reports an agent status change (`agent.status.changed`, which the panel subscribes to while it is
+open). Orca sends that event for terminal panes only, so a chat tab that finishes its turn leaves the
+list when you refresh.
+
+When you press **确认切换**, the worker checks the agents again at that moment. If any Claude is
+working, the switch does not start: the panel shows the list and the button turns into
+**仍然切换**. Pressing it starts the switch anyway. If none is working, the switch starts at once.
+
+Pressing **确认切换** (or **仍然切换**) runs these steps in order:
 
 0. **Checks that refuse the switch before anything is closed.** The switch does not start when:
    - another switch is still running, in this worker or in one Orca restarted since: a lock file
@@ -94,8 +115,9 @@ orca plugin open local.ccacc-switcher --panel ccacc-switcher
 or install it from Git with `orca plugin install https://github.com/geminiwen/ccacc-orca-plugin`.
 
 The plugin asks for: running its own Node worker, `workspace:read` (list workspaces),
-`agent:read` (list their agents), `notifications:show`, `settings:own` and `storage:own` (the
-switch state).
+`workspace:write` (the 查看 button: focus an agent's terminal pane or open its workspace),
+`agent:read` (list their agents and hear their status changes), `notifications:show`,
+`settings:own` and `storage:own` (the switch state).
 
 ### Settings
 

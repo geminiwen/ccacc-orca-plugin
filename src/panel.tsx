@@ -7,6 +7,7 @@ import {
   EmptyState,
   IconButton,
   KeyValue,
+  on,
   plugin,
   read,
   Row,
@@ -17,7 +18,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { Account, ListAnswer, SessionNote, SwitchResult } from './protocol.ts'
+import type { Account, ListAnswer, SessionNote, SwitchResult, WorkingAgent } from './protocol.ts'
 
 type ListState = { status: 'loading' } | ListAnswer
 
@@ -27,6 +28,11 @@ const busy = atom(false)
 const step = atom<string | null>(null)
 const result = atom<SwitchResult | null>(null)
 const startError = atom<string | null>(null)
+/** Claude agents mid-turn, as the worker last listed them. */
+const working = atom<WorkingAgent[]>([])
+/** The worker refused the switch because agents were working: the next press goes ahead anyway. */
+const confirming = atom(false)
+const focusError = atom<string | null>(null)
 
 export function optionLabel(account: Account): string {
   return `${account.name} · ${account.plan ?? '未知套餐'}${account.active ? ' (当前)' : ''}`
@@ -91,7 +97,42 @@ async function loadState(): Promise<void> {
   }
 }
 
+let workingLoad: Promise<void> | null = null
+let workingAgain = false
+
+/** Asks the worker for the working agents; calls that arrive while one runs fold into one more. */
+function loadWorking(): Promise<void> {
+  if (workingLoad) {
+    workingAgain = true
+    return workingLoad
+  }
+  workingLoad = (async () => {
+    do {
+      workingAgain = false
+      try {
+        const answer = await plugin.request('ccacc.working')
+        set(working, answer.agents)
+      } catch {
+        // The worker could not answer: leave what the panel shows.
+      }
+    } while (workingAgain)
+    workingLoad = null
+  })()
+  return workingLoad
+}
+
+async function focusAgent(agent: WorkingAgent): Promise<void> {
+  set(focusError, null)
+  try {
+    const answer = await plugin.request('ccacc.focus', { workspaceId: agent.workspaceId, terminalId: agent.terminalId })
+    if (!answer.ok) set(focusError, answer.reason)
+  } catch (error) {
+    set(focusError, `没能打开它：${(error as Error).message}`)
+  }
+}
+
 async function refresh(): Promise<void> {
+  void loadWorking()
   set(list, { status: 'loading' })
   try {
     const answer = await plugin.request('ccacc.list')
@@ -108,13 +149,21 @@ async function refresh(): Promise<void> {
 async function confirmSwitch(): Promise<void> {
   const name = read(selected)
   if (!name || read(busy)) return
+  const force = read(confirming) && read(working).length > 0
   set(startError, null)
   set(result, null)
   set(busy, true)
   set(step, '准备切换')
   try {
-    const answer = await plugin.request('ccacc.switch', { name })
-    if (!answer.started) {
+    const answer = await plugin.request('ccacc.switch', force ? { name, force: true } : { name })
+    if (answer.started) {
+      set(confirming, false)
+    } else if (answer.working && answer.working.length > 0) {
+      set(busy, false)
+      set(step, null)
+      set(working, answer.working)
+      set(confirming, true)
+    } else {
       set(busy, false)
       set(step, null)
       set(startError, answer.reason)
@@ -127,6 +176,9 @@ async function confirmSwitch(): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
+  // A confirmation is only good for the panel the person saw it in.
+  set(confirming, false)
+  set(focusError, null)
   ctx.subscriptions.push(
     plugin.on('ccacc.switch.progress', ({ step: now }) => {
       set(busy, true)
@@ -137,6 +189,9 @@ export function setup(ctx: PanelContext): void {
       set(step, null)
       set(result, finished)
       void refresh()
+    }),
+    on('agent.status.changed', () => {
+      void loadWorking()
     })
   )
   void refresh()
@@ -151,6 +206,35 @@ function NoteList({ notes }: { notes: SessionNote[] }) {
         </Text>
       ))}
     </Stack>
+  )
+}
+
+const STATE_TEXT: Record<WorkingAgent['state'], string> = { working: '正在工作', blocked: '等待确认' }
+
+function WorkingList({ agents, asking, error }: { agents: WorkingAgent[]; asking: boolean; error: string | null }) {
+  return (
+    <Callout tone="warning" title={`有 ${agents.length} 个 Claude 正在工作`}>
+      <Stack gap="xs">
+        {asking ? <Text size="sm">切换会打断它们。确定要切换，再按一次「仍然切换」。</Text> : null}
+        {agents.map((agent) => (
+          <Row gap="sm" align="center">
+            <Box grow>
+              <Text size="xs" truncate>
+                {`${agent.title} · ${agent.workspace} · ${STATE_TEXT[agent.state]}`}
+              </Text>
+            </Box>
+            <Button size="xs" variant="outline" onPress={() => focusAgent(agent)}>
+              查看
+            </Button>
+          </Row>
+        ))}
+        {error ? (
+          <Text size="xs" tone="danger">
+            {error}
+          </Text>
+        ) : null}
+      </Stack>
+    </Callout>
   )
 }
 
@@ -211,6 +295,8 @@ export default function Panel() {
   const chosen = all.find((a) => a.name === name) ?? null
   const finished = read(result)
   const failedStart = read(startError)
+  const busyAgents = read(working)
+  const asking = read(confirming) && busyAgents.length > 0
 
   if ('status' in state) {
     return <Spinner label="正在读取 ccacc 账号" />
@@ -218,7 +304,7 @@ export default function Panel() {
   if (!state.ok) {
     return (
       <Stack gap="md">
-        <Callout tone="danger" title="读不到 ccacc 账号">
+        <Callout tone="danger" title={state.missing ? '没有安装 ccacc' : '读不到 ccacc 账号'}>
           <Text size="sm">{state.error}</Text>
         </Callout>
         <Button icon="refresh" variant="outline" onPress={refresh}>
@@ -253,10 +339,11 @@ export default function Panel() {
           />
         </Box>
         <Button variant="solid" tone="accent" disabled={switchDisabled} onPress={confirmSwitch}>
-          确认切换
+          {asking ? '仍然切换' : '确认切换'}
         </Button>
         <IconButton icon="refresh" label="刷新账号列表" variant="ghost" onPress={refresh} />
       </Row>
+      {busyAgents.length > 0 && !isBusy ? <WorkingList agents={busyAgents} asking={asking} error={read(focusError)} /> : null}
       {chosen ? <Details account={chosen} /> : null}
       {isBusy ? <Spinner label={read(step) ?? '正在切换'} /> : null}
       {failedStart ? (
