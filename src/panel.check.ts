@@ -10,8 +10,8 @@ const nobody = { agents: [], unchecked: [] }
 const idle = { running: false, account: null, startedAt: null, step: null, result: null }
 const working = {
   agents: [
-    { title: 'Fix login', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' },
-    { title: 'Docs chat', workspace: 'wt-two', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
+    { title: 'Fix login', project: 'ccacc', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' },
+    { title: 'Docs chat', project: null, workspace: 'wt-two-with-a-really-long-worktree-name', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
   ],
   unchecked: ['wt-three']
 }

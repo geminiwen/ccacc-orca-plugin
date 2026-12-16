@@ -39,6 +39,8 @@ export interface SwitchResult {
  */
 export interface WorkingAgent {
   title: string
+  /** The Orca project (repository or folder) the workspace belongs to; null when Orca names none. */
+  project: string | null
   workspace: string
   workspaceId: string
   terminalId: string | null

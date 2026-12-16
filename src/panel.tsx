@@ -224,6 +224,22 @@ function NoteList({ notes }: { notes: SessionNote[] }) {
 }
 
 
+/** At most `max` characters, the cut marked with "…". */
+export function clip(text: string, max: number): string {
+  const chars = Array.from(text)
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text
+}
+
+/** One working agent as labelled rows: 项目 / 工作区 / 任务, plus 状态 when it waits for approval. */
+export function agentItems(agent: WorkingAgent): { label: string; value: string; tone?: 'warning' }[] {
+  return [
+    { label: '项目', value: agent.project ?? '—' },
+    { label: '工作区', value: clip(agent.workspace, 24) },
+    { label: '任务', value: agent.title },
+    ...(agent.state === 'blocked' ? [{ label: '状态', value: '等待确认', tone: 'warning' as const }] : [])
+  ]
+}
+
 function WorkingView({ list, asking, error }: { list: WorkingList; asking: boolean; error: string | null }) {
   const { agents, unchecked } = list
   const title = agents.length > 0 ? `有 ${agents.length} 个 Claude 正在工作` : '没法确认有没有 Claude 正在工作'
@@ -233,16 +249,16 @@ function WorkingView({ list, asking, error }: { list: WorkingList; asking: boole
         {asking ? <Text size="sm">切换会打断它们。确定要切换，再按一次「仍然切换」。</Text> : null}
         {unchecked.length > 0 ? <Text size="xs">{`读不到这些工作区的 agent 列表：${unchecked.join('、')}`}</Text> : null}
         {agents.map((agent) => (
-          <Row gap="sm" align="center">
-            <Box grow>
-              <Text size="xs" truncate>
-                {`${agent.title} · ${agent.workspace}${agent.state === 'blocked' ? ' · 等待确认' : ''}`}
-              </Text>
-            </Box>
-            <Button size="xs" variant="outline" onPress={() => focusAgent(agent)}>
-              查看
-            </Button>
-          </Row>
+          <Box border radius="md" padding="sm" background="card">
+            <Stack gap="xs">
+              <KeyValue items={agentItems(agent)} />
+              <Row justify="end">
+                <Button size="xs" variant="outline" onPress={() => focusAgent(agent)}>
+                  查看
+                </Button>
+              </Row>
+            </Stack>
+          </Box>
         ))}
         {error ? (
           <Text size="xs" tone="danger">

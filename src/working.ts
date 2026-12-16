@@ -6,6 +6,7 @@ type Host = { call(method: string, params?: unknown): Promise<unknown> }
 interface WorkspaceRow {
   id: string
   name: string
+  project?: string | null
   hostId: string | null
 }
 
@@ -48,6 +49,7 @@ export async function listWorkingAgents(host: Host): Promise<WorkingList> {
       if (agent.agent !== 'claude' || (agent.state !== 'working' && agent.state !== 'blocked')) continue
       found.push({
         title: agent.title?.trim() || 'Claude',
+        project: workspace.project?.trim() || null,
         workspace: workspace.name,
         workspaceId: workspace.id,
         terminalId: agent.terminalId || null,

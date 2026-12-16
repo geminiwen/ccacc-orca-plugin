@@ -48,8 +48,15 @@ function callouts(p: TestPanel): string[] {
 
 /** The account details KeyValue as { label: value }. */
 function detailsOf(p: TestPanel): Record<string, unknown> {
-  const items = (p.find({ type: 'KeyValue' })?.props.items ?? []) as { label: string; value: unknown }[]
-  return Object.fromEntries(items.map((item) => [item.label, item.value]))
+  return keyValues(p).find((rows) => '账号名称' in rows) ?? {}
+}
+
+/** Every KeyValue on the panel as { label: value }. */
+function keyValues(p: TestPanel): Record<string, unknown>[] {
+  return p.findAll({ type: 'KeyValue' }).map((kv) => {
+    const items = (kv.props.items ?? []) as { label: string; value: unknown }[]
+    return Object.fromEntries(items.map((item) => [item.label, item.value]))
+  })
 }
 
 test('time and expiry formatting', () => {
@@ -174,14 +181,17 @@ test('empty and error states', async () => {
   assert.ok(panel.find(switchButton))
 })
 
-const PANE: WorkingAgent = { title: 'Fix login', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' }
-const CHAT: WorkingAgent = { title: 'Docs chat', workspace: 'wt-two', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
+const PANE: WorkingAgent = { title: 'Fix login', project: 'ccacc', workspace: 'wt-one', workspaceId: 'repo1::/fake/wt-one', terminalId: 'term_running', state: 'working' }
+const CHAT: WorkingAgent = { title: 'Docs chat', project: null, workspace: 'wt-two-with-a-really-long-worktree-name', workspaceId: 'identity:fake-two', terminalId: null, state: 'blocked' }
 
 test('lists the Claude agents that are working, each with a 查看 button', async () => {
   panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents: [PANE, CHAT], unchecked: [] }) }) })
   assert.ok(callouts(panel).includes('有 2 个 Claude 正在工作'))
-  assert.ok(panel.find({ text: 'Fix login · wt-one' }))
-  assert.ok(panel.find({ text: 'Docs chat · wt-two · 等待确认' }))
+  const rows = keyValues(panel).filter((kv) => '任务' in kv)
+  assert.deepEqual(rows, [
+    { 项目: 'ccacc', 工作区: 'wt-one', 任务: 'Fix login' },
+    { 项目: '—', 工作区: 'wt-two-with-a-really-lo…', 任务: 'Docs chat', 状态: '等待确认' }
+  ])
   assert.equal(panel.findAll({ role: 'button', text: '查看' }).length, 2)
   // Only shown before the first press.
   assert.equal(panel.find({ text: /再按一次/ }), null)
@@ -240,7 +250,7 @@ test('confirm: with agents working, the first press only asks; 仍然切换 swit
   await panel.press(switchButton)
   assert.deepEqual(switches, [{ name: 'home' }])
   assert.ok(callouts(panel).includes('有 1 个 Claude 正在工作'))
-  assert.ok(panel.find({ text: 'Fix login · wt-one' }))
+  assert.ok(keyValues(panel).some((kv) => kv['任务'] === 'Fix login'))
   assert.ok(panel.find({ text: /再按一次「仍然切换」/ }))
   const again = panel.find({ role: 'button', text: '仍然切换' })
   assert.ok(again)
@@ -302,7 +312,7 @@ test('the refresh button reloads the working list', async () => {
   agents = [CHAT]
   await panel.press({ label: '刷新账号列表' })
   await panel.settled()
-  assert.ok(panel.find({ text: 'Docs chat · wt-two · 等待确认' }))
+  assert.ok(keyValues(panel).some((kv) => kv['任务'] === 'Docs chat' && kv['状态'] === '等待确认'))
 })
 
 test('a missing ccacc says it is not installed', async () => {

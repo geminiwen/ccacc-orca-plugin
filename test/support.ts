@@ -19,7 +19,7 @@ export const BACKUP_EMAIL = 'pat.backup@example.test'
 
 export const WORKSPACES = {
   workspaces: [
-    { id: 'repo1::/fake/wt-one', kind: 'worktree', name: 'wt-one', path: '/fake/wt-one', branch: 'main', hostId: 'local' },
+    { id: 'repo1::/fake/wt-one', kind: 'worktree', name: 'wt-one', project: 'ccacc', path: '/fake/wt-one', branch: 'main', hostId: 'local' },
     { id: 'identity:fake-two', kind: 'worktree', name: 'wt-two', path: '/fake/wt-two', branch: 'dev', hostId: null },
     { id: 'repo9::/remote/wt', kind: 'worktree', name: 'remote', path: '/remote/wt', branch: 'x', hostId: 'ssh:box' }
   ],
