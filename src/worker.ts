@@ -3,7 +3,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { accessSync, constants, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { FocusAnswer, ListAnswer, SwitchAnswer, SwitchResult, SwitchState } from './protocol.ts'
+import type { ClearAnswer, FocusAnswer, ListAnswer, SwitchAnswer, SwitchResult, SwitchState } from './protocol.ts'
 import { childPath, expandHome, runProcess } from './run.ts'
 import { liveLock } from './lock.ts'
 import { listAccounts, lockHeldMessage, performSwitch, summarize } from './switch.ts'
@@ -163,6 +163,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('ccacc.state', () => currentState())
+
+  orca.panels.handle('ccacc.clear', async (): Promise<ClearAnswer> => {
+    if (running || (await heldBySomeoneElse())) return { ok: false, reason: '切换还在进行，结束后才能清除' }
+    let stored: unknown = null
+    try {
+      stored = await orca.storage.get(STATE_KEY)
+    } catch {
+      stored = null
+    }
+    // Checked again after the awaits: a switch that started meanwhile keeps its record.
+    if (running) return { ok: false, reason: '切换还在进行，结束后才能清除' }
+    if (isStoredState(stored)) await save({ running: false, account: stored.account, startedAt: stored.startedAt, result: null })
+    return { ok: true }
+  })
 
   const host = orca.host as unknown as { call(method: string, params?: unknown): Promise<unknown> }
 

@@ -173,6 +173,21 @@ test('switch: a failing ccacc use launches nothing and reports the error', async
   await worker.deactivate()
 })
 
+test('clear forgets the last result, and is refused while a switch runs', async () => {
+  const { host } = setup()
+  const worker = await mountWorker(main, { host })
+  await worker.request('ccacc.switch', { name: 'home', force: true })
+  assert.deepEqual(await worker.request('ccacc.clear'), { ok: false, reason: '切换还在进行，结束后才能清除' })
+  await finished(worker)
+  assert.ok((await worker.request('ccacc.state')).result)
+  assert.deepEqual(await worker.request('ccacc.clear'), { ok: true })
+  const state = await worker.request('ccacc.state')
+  assert.equal(state.running, false)
+  assert.equal(state.result, null)
+  assert.equal((host.data().storage[STATE_KEY] as { result: unknown }).result, null)
+  await worker.deactivate()
+})
+
 test('a switch cut short by a worker restart is reported as interrupted, never as running', async () => {
   const { host } = setup()
   // What the previous worker stored when it started, before it died.

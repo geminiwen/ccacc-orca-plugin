@@ -38,6 +38,7 @@ const working = atom<WorkingList>({ agents: [], unchecked: [] })
  */
 const confirmedFor = atom<string | null>(null)
 const focusError = atom<string | null>(null)
+const clearError = atom<string | null>(null)
 /** Whether the switch hands each open Claude session over to a new one (the handoff files). */
 const inherit = atom(true)
 
@@ -163,12 +164,29 @@ async function refresh(): Promise<void> {
   await loadState()
 }
 
+/** Hides the last switch's outcome and asks the worker to forget it, so a reopened panel does not bring it back. */
+async function clearResult(): Promise<void> {
+  const shown = read(result)
+  set(result, null)
+  set(clearError, null)
+  try {
+    const answer = await plugin.request('ccacc.clear')
+    if (answer.ok) return
+    set(clearError, answer.reason)
+  } catch (error) {
+    set(clearError, `没能清除：${(error as Error).message}`)
+  }
+  // The worker still has it: show it again rather than let it come back on the next reload.
+  if (read(result) === null) set(result, shown)
+}
+
 async function confirmSwitch(): Promise<void> {
   const name = read(selected)
   if (!name || read(busy)) return
   // Only for the account the person was warned about, and only while the warning still shows.
   const force = read(confirmedFor) === name && hasWorking(read(working))
   set(startError, null)
+  set(clearError, null)
   set(result, null)
   set(busy, true)
   set(step, '准备切换')
@@ -504,7 +522,21 @@ export default function Panel() {
           <Text size="sm">{failedStart}</Text>
         </Callout>
       ) : null}
-      {finished && !isBusy ? <ResultView value={finished} /> : null}
+      {finished && !isBusy ? (
+        <Stack gap="xs">
+          <ResultView value={finished} />
+          <Row justify="end">
+            <Button size="xs" variant="ghost" icon="close" onPress={clearResult}>
+              清除这条结果
+            </Button>
+          </Row>
+        </Stack>
+      ) : null}
+      {read(clearError) && !isBusy ? (
+        <Callout tone="danger" title="没能清除">
+          <Text size="sm">{read(clearError)!}</Text>
+        </Callout>
+      ) : null}
     </Stack>
   )
 }

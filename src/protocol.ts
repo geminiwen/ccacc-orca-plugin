@@ -132,6 +132,8 @@ export interface WorkingList {
  */
 export type SwitchAnswer = { started: true } | { started: false; reason: string; working?: WorkingList }
 
+export type ClearAnswer = { ok: true } | { ok: false; reason: string }
+
 export type FocusAnswer = { ok: true } | { ok: false; reason: string }
 
 /** Whether a switch is running now, and the last one's outcome. */
@@ -158,6 +160,8 @@ declare module 'orca' {
     'ccacc.focus': { input: { workspaceId: string; terminalId: string | null }; output: FocusAnswer }
     /** Whether a switch runs now and the last one's outcome, for a panel opened (or reopened) later. */
     'ccacc.state': { output: SwitchState }
+    /** Forgets the last switch's outcome, so the panel stops showing it. Refused while a switch runs. */
+    'ccacc.clear': { output: ClearAnswer }
   }
   interface PluginPanelEvents {
     /** What the running switch is doing now. */

@@ -235,6 +235,39 @@ test('the panel is not left busy when the worker died mid-switch', async () => {
   assert.ok(panel.find({ text: /上一次切换没有正常结束/ }))
 })
 
+test('the last result can be cleared, and stays cleared after a refresh', async () => {
+  let state: SwitchState = { running: false, account: 'home', startedAt: 1, step: null, result: DONE }
+  let cleared = 0
+  panel = await mount(panelModule, {
+    host: host(LIST, {
+      'ccacc.state': () => state,
+      'ccacc.clear': () => {
+        cleared++
+        state = { ...state, result: null }
+        return { ok: true }
+      }
+    })
+  })
+  assert.ok(panel.find({ text: /已切换到 home/ }))
+  await panel.press({ role: 'button', text: '清除这条结果' })
+  assert.equal(cleared, 1)
+  assert.equal(panel.find({ text: /已切换到 home/ }), null)
+  await panel.press({ label: '刷新账号列表' })
+  assert.equal(panel.find({ text: /已切换到 home/ }), null)
+})
+
+test('a refused clear keeps the result and says why', async () => {
+  panel = await mount(panelModule, {
+    host: host(LIST, {
+      'ccacc.state': () => ({ running: false, account: 'home', startedAt: 1, step: null, result: DONE }),
+      'ccacc.clear': () => ({ ok: false, reason: '切换还在进行，结束后才能清除' })
+    })
+  })
+  await panel.press({ role: 'button', text: '清除这条结果' })
+  assert.ok(panel.find({ text: /已切换到 home/ }))
+  assert.ok(panel.find({ text: /切换还在进行，结束后才能清除/ }))
+})
+
 test('a refused start is shown and the button comes back', async () => {
   panel = await mount(panelModule, {
     host: host(LIST, { 'ccacc.switch': () => ({ started: false, reason: '已经有一次切换在进行' }) })
