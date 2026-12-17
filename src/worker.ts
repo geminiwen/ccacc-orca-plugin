@@ -168,18 +168,25 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('ccacc.working', () => listWorkingAgents(host))
 
   orca.panels.handle('ccacc.focus', async ({ workspaceId, terminalId }): Promise<FocusAnswer> => {
-    try {
-      if (typeof terminalId === 'string' && terminalId) {
+    const hasWorkspace = typeof workspaceId === 'string' && workspaceId !== ''
+    if (typeof terminalId === 'string' && terminalId) {
+      try {
         const answer = (await host.call('terminal.focus', { terminalId })) as { focused?: boolean } | null
         if (answer?.focused === false) return { ok: false, reason: '没能跳到它的终端，Orca 没有切过去，请再按一次或手动打开' }
-      } else if (typeof workspaceId === 'string' && workspaceId) {
-        await host.call('workspace.open', { workspaceId })
-      } else {
-        return { ok: false, reason: '不知道它在哪个工作区' }
+        return { ok: true }
+      } catch (error) {
+        // The terminal is gone (closed since the list was read, or a chat whose status still names
+        // an old terminal): open its workspace instead, as for a chat.
+        if (!hasWorkspace) return { ok: false, reason: `没能跳到它的终端：${(error as Error).message}` }
       }
+    } else if (!hasWorkspace) {
+      return { ok: false, reason: '不知道它在哪个工作区' }
+    }
+    try {
+      await host.call('workspace.open', { workspaceId })
       return { ok: true }
     } catch (error) {
-      return { ok: false, reason: `没能打开它：${(error as Error).message}` }
+      return { ok: false, reason: `没能打开它所在的工作区：${(error as Error).message}` }
     }
   })
 

@@ -276,6 +276,23 @@ test('switch: an unreadable workspace list also refuses without force', async ()
   await worker.deactivate()
 })
 
+test('focus: a terminal that is gone falls back to opening its workspace', async () => {
+  const { host: base } = workingHost()
+  const host = mockHost({
+    settings: base.data().settings as Record<string, string>,
+    results: {
+      'terminal.focus': () => {
+        throw new Error('no live terminal has this id')
+      },
+      'workspace.open': () => ({ opened: true })
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  assert.deepEqual(await worker.request('ccacc.focus', { workspaceId: 'folder:bot', terminalId: 'term_gone' }), { ok: true })
+  assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'folder:bot' }])
+  await worker.deactivate()
+})
+
 test('focus: focused:false from Orca is reported as not ok', async () => {
   const { host: base } = workingHost()
   const host = mockHost({
