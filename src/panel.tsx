@@ -309,18 +309,24 @@ function WorkingView({ list, asking, error }: { list: WorkingList; asking: boole
       <Stack gap="xs">
         {asking ? <Text size="sm">切换会打断它们。确定要切换，再按一次「仍然切换」。</Text> : null}
         {unchecked.length > 0 ? <Text size="xs">{`读不到这些工作区的 agent 列表：${unchecked.join('、')}`}</Text> : null}
-        {agents.map((agent) => (
-          <Box border radius="md" padding="sm" background="card">
+        {agents.length > 0 ? (
+          <Collapsible title={`看看是哪些（${agents.length}）`} defaultOpen={false}>
             <Stack gap="xs">
-              <KeyValue items={agentItems(agent)} />
-              <Row justify="end">
-                <Button size="xs" variant="outline" onPress={() => focusAgent(agent)}>
-                  查看
-                </Button>
-              </Row>
+              {agents.map((agent) => (
+                <Box border radius="md" padding="sm" background="card">
+                  <Stack gap="xs">
+                    <KeyValue items={agentItems(agent)} />
+                    <Row justify="end">
+                      <Button size="xs" variant="outline" onPress={() => focusAgent(agent)}>
+                        查看
+                      </Button>
+                    </Row>
+                  </Stack>
+                </Box>
+              ))}
             </Stack>
-          </Box>
-        ))}
+          </Collapsible>
+        ) : null}
         {error ? (
           <Text size="xs" tone="danger">
             {error}
@@ -342,7 +348,7 @@ function ResultView({ value }: { value: SwitchResult }) {
   if (value.inherited === false) {
     return (
       <Callout tone="success" title={`已切换到 ${value.account}`}>
-        <Text size="sm">没有继承上下文：没有整理交接文件，也没有打开新会话。原来的 Claude 进程都已关闭。</Text>
+        <Text size="sm">这次没有交接：没有整理交接文件，没有动任何聊天，也没有打开新会话。原来的 Claude 进程都已关闭。</Text>
       </Callout>
     )
   }
@@ -484,7 +490,7 @@ export default function Panel() {
         <IconButton icon="refresh" label="刷新账号列表" variant="ghost" onPress={refresh} />
         {/* Kept whole: the account picker gives up the width instead. */}
         <Box shrink={false}>
-          <Checkbox label="继承上下文" checked={read(inherit)} disabled={isBusy} onChange={(checked) => set(inherit, checked)} />
+          <Checkbox label="允许交接" checked={read(inherit)} disabled={isBusy} onChange={(checked) => set(inherit, checked)} />
         </Box>
         <Button variant="solid" tone="accent" disabled={switchDisabled} onPress={confirmSwitch}>
           {asking ? '仍然切换' : '确认切换'}

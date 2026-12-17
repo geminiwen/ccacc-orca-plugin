@@ -1015,7 +1015,7 @@ export function paneEnded(now: PaneMark | null): { ok: true } | { ok: false; rea
 /** One line for the notification. */
 export function summarize(result: SwitchResult): string {
   if (!result.ok) return result.error ?? '切换失败'
-  if (result.inherited === false) return `已切换到 ${result.account}，没有继承上下文`
+  if (result.inherited === false) return `已切换到 ${result.account}，这次没有交接`
   const groups = (result.chats ?? []).map(chatGroup)
   const sent = groups.filter((g) => g === 'sent').length
   const notSent = groups.length - sent

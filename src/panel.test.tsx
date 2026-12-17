@@ -101,6 +101,11 @@ function detailsOf(p: TestPanel): Record<string, unknown> {
 }
 
 /** Every KeyValue on the panel as { label: value }. */
+/** The working agents sit in a Collapsible, folded by default: open it to see their cards. */
+async function openWorking(p: TestPanel): Promise<void> {
+  await p.toggle({ type: 'Collapsible', label: /看看是哪些/ })
+}
+
 function keyValues(p: TestPanel): Record<string, unknown>[] {
   return p.findAll({ type: 'KeyValue' }).map((kv) => {
     const items = (kv.props.items ?? []) as { label: string; value: unknown }[]
@@ -266,6 +271,12 @@ const CHAT: WorkingAgent = { title: 'Docs chat', bot: false, project: null, work
 test('lists the Claude agents that are working, each with a 查看 button', async () => {
   panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents: [PANE, CHAT], unchecked: [] }) }) })
   assert.ok(callouts(panel).includes('有 2 个 Claude 正在工作'))
+  // Folded by default: only the count shows until it is opened.
+  const fold = panel.find({ type: 'Collapsible' })
+  assert.equal(fold?.props.title, '看看是哪些（2）')
+  assert.ok(fold?.props.defaultOpen !== true)
+  assert.equal(panel.findAll({ role: 'button', text: '查看' }).length, 0)
+  await openWorking(panel)
   const rows = keyValues(panel).filter((kv) => '任务' in kv)
   assert.deepEqual(rows, [
     { 项目: 'ccacc', 工作区: 'wt-one', 任务: 'Fix login' },
@@ -284,6 +295,7 @@ test('a bot at work is a Bot card, with its task only when the chat has a title'
   const asked: WorkingAgent = { ...bot, title: '整理周报', state: 'blocked' }
   panel = await mount(panelModule, { host: host(LIST, { 'ccacc.working': () => ({ agents: [bot, asked], unchecked: [] }) }) })
   assert.ok(callouts(panel).includes('有 2 个 Claude 正在工作'))
+  await openWorking(panel)
   assert.deepEqual(
     keyValues(panel).filter((kv) => 'Bot' in kv),
     [{ Bot: 'CG 温' }, { Bot: 'CG 温', 任务: '整理周报', 状态: '等待确认' }]
@@ -306,6 +318,7 @@ test('查看 focuses a pane by terminal and a chat by opening its workspace', as
       }
     })
   })
+  await openWorking(panel)
   const buttons = panel.findAll({ role: 'button', text: '查看' })
   await panel.press(buttons[0]!)
   await panel.press(buttons[1]!)
@@ -322,11 +335,12 @@ test('a failed 查看 is shown under the list', async () => {
       'ccacc.focus': () => ({ ok: false, reason: '没能打开它：gone' })
     })
   })
+  await openWorking(panel)
   await panel.press({ role: 'button', text: '查看' })
   assert.ok(panel.find({ text: '没能打开它：gone' }))
 })
 
-test('继承上下文 starts checked; unchecked, the switch asks for no handoff and says so when done', async () => {
+test('允许交接 starts checked; unchecked, the switch asks for no handoff and says so when done', async () => {
   const switches: unknown[] = []
   panel = await mount(panelModule, {
     host: host(LIST, {
@@ -336,7 +350,7 @@ test('继承上下文 starts checked; unchecked, the switch asks for no handoff 
       }
     })
   })
-  const box = { type: 'Checkbox', label: '继承上下文' } as const
+  const box = { type: 'Checkbox', label: '允许交接' } as const
   assert.equal(panel.find(box)?.props.checked, true)
   await panel.toggle(box)
   assert.equal(panel.find(box)?.props.checked, false)
@@ -344,7 +358,7 @@ test('继承上下文 starts checked; unchecked, the switch asks for no handoff 
   assert.deepEqual(switches, [{ name: 'home', inherit: false }])
   await panel.post('ccacc.switch.finished', { ...DONE, inherited: false, opened: 0, failures: [], leftOpen: [] })
   assert.ok(callouts(panel).includes('已切换到 home'))
-  assert.ok(panel.find({ text: /没有继承上下文/ }))
+  assert.ok(panel.find({ text: /这次没有交接/ }))
   assert.equal(panel.find({ text: /打开了/ }), null)
 })
 
@@ -362,6 +376,7 @@ test('confirm: with agents working, the first press only asks; 仍然切换 swit
   await panel.press(switchButton)
   assert.deepEqual(switches, [{ name: 'home', inherit: true }])
   assert.ok(callouts(panel).includes('有 1 个 Claude 正在工作'))
+  await openWorking(panel)
   assert.ok(keyValues(panel).some((kv) => kv['任务'] === 'Fix login'))
   assert.ok(panel.find({ text: /再按一次「仍然切换」/ }))
   const again = panel.find({ role: 'button', text: '仍然切换' })
@@ -424,6 +439,7 @@ test('the refresh button reloads the working list', async () => {
   agents = [CHAT]
   await panel.press({ label: '刷新账号列表' })
   await panel.settled()
+  await openWorking(panel)
   assert.ok(keyValues(panel).some((kv) => kv['任务'] === 'Docs chat' && kv['状态'] === '等待确认'))
 })
 
