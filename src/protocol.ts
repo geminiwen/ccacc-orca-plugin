@@ -14,11 +14,70 @@ export type ListAnswer =
   | { ok: true; active: string | null; accounts: Account[]; busy: boolean }
   | { ok: false; error: string; busy: boolean; /** No ccacc at the configured path: it is not installed. */ missing?: boolean }
 
-/** A session the switch could not hand over, or an old tab left for the person to close. */
+/**
+ * A session the switch could not hand over, or an old pane or tab left for the person. `reason`
+ * says what happened, `todo` what to do about it.
+ */
 export interface SessionNote {
   title: string
   workspace: string
   reason: string
+  /** What the person should do; missing in results from before 0.1.3. */
+  todo?: string
+  /** The start of the session id, to tell sessions with the same title apart. */
+  id?: string
+  /** What Orca or the plugin said, for the plugin log only: never shown to the person. */
+  detail?: string
+  /** The Orca project its workspace belongs to (0.1.4 on). */
+  project?: string | null
+  /** Which session and what happened, in one plain line (0.1.4 on), such as 「ccacc 的 main 工作区里，有一个 Claude 终端没有交接」. */
+  heading?: string
+  /** What it is (「Claude 终端」) and what happened (「没有交接」), for the heading. */
+  noun?: string
+  event?: string
+}
+
+/**
+ * What happened to one Orca chat (Claude, kind chat). `sent`: cleared and sent the handoff prompt;
+ * the plugin does not watch what follows. `not-sent`: the handoff did not reach it (see `what`), and
+ * `todo` says what to do, with `prompt` the text to send.
+ */
+export interface ChatNote {
+  /** Which chat, readable on its own: bot or workspace, title, start of the Orca session id. */
+  label: string
+  title: string
+  workspace: string
+  bot: boolean
+  orcaSessionId: string
+  status: 'sent' | 'not-sent'
+  /** What happened, in full sentences. */
+  what: string
+  /** What the person should do ("不用处理。" when nothing). */
+  todo: string
+  handoffPath?: string
+  /** The prompt to send by hand, when the person has to. */
+  prompt?: string
+  /** What Orca or the plugin said, for the plugin log only: never shown to the person. */
+  detail?: string
+}
+
+/** The todo of a note that asks nothing of the person. */
+export const NOTHING_TO_DO = '不用处理。'
+
+/** Where a chat goes in the notification and the panel. A result from before 0.1.4 maps by its todo. */
+export type ChatGroup = 'sent' | 'not-sent'
+
+export function chatGroup(chat: Pick<ChatNote, 'status' | 'todo'>): ChatGroup {
+  if (chat.status === 'sent' || chat.status === 'not-sent') return chat.status
+  return chat.todo === NOTHING_TO_DO ? 'sent' : 'not-sent'
+}
+
+/** A new terminal session that took over an old one. */
+export interface OpenedSession {
+  title: string
+  workspace: string
+  /** The start of the old session id. */
+  id: string
 }
 
 export interface SwitchResult {
@@ -32,6 +91,12 @@ export interface SwitchResult {
   opened: number
   failures: SessionNote[]
   leftOpen: SessionNote[]
+  /** The new terminal sessions that opened (0.1.4 on): which old session each one took over. */
+  openedSessions?: OpenedSession[]
+  /** One note per Orca chat handled in place (0.1.3 on). */
+  chats?: ChatNote[]
+  /** Before 0.1.4: set when chats got new chats instead. */
+  chatFallback?: string
   finishedAt: number
 }
 

@@ -4,6 +4,7 @@ import {
   Box,
   Button,
   Callout,
+  Collapsible,
   Checkbox,
   EmptyState,
   IconButton,
@@ -19,7 +20,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { Account, ListAnswer, SessionNote, SwitchResult, WorkingAgent, WorkingList } from './protocol.ts'
+import { chatGroup, type Account, type ChatNote, type ListAnswer, type SessionNote, type SwitchResult, type WorkingAgent, type WorkingList } from './protocol.ts'
 
 type ListState = { status: 'loading' } | ListAnswer
 
@@ -214,13 +215,62 @@ export function setup(ctx: PanelContext): void {
   void refresh()
 }
 
+/** "Fix login（wt-one，10000000）": the session's title, workspace and the start of its id. */
+export function noteHeading(note: SessionNote): string {
+  const where = [note.workspace, note.id].filter((part) => part).join('，')
+  return where ? `${note.title}（${where}）` : note.title
+}
+
+/** Each session: which one, what happened, what to do. */
 function NoteList({ notes }: { notes: SessionNote[] }) {
   return (
-    <Stack gap="xs">
+    <Stack gap="sm">
       {notes.map((note) => (
-        <Text size="xs">
-          {`· ${note.title}（${note.workspace}）：${note.reason}`}
-        </Text>
+        <Stack gap="xs">
+          <Text size="xs" weight="medium">{`· ${note.heading ?? noteHeading(note)}`}</Text>
+          <Text size="xs">{note.heading ? `原因：${note.reason}` : note.reason}</Text>
+          {note.todo ? <Text size="xs">{`你要做的：${note.todo}`}</Text> : null}
+        </Stack>
+      ))}
+    </Stack>
+  )
+}
+
+/**
+ * One sentence on why a chat's handoff did not go out, for a Collapsible's description: the first
+ * sentence of its note, without the leading 「没发出去：」.
+ */
+export function chatReason(what: string): string {
+  const first = what.replace(/^没发出去：/, '')
+  const end = first.indexOf('。')
+  return end >= 0 ? first.slice(0, end + 1) : first
+}
+
+/** What follows the first sentence of a chat's note (what it means for the chat), if anything. */
+function chatAfterReason(what: string): string {
+  const end = what.indexOf('。')
+  return end >= 0 ? what.slice(end + 1).trim() : ''
+}
+
+/**
+ * Each chat whose handoff did not go out: one folded section per chat, named by the chat, with the
+ * reason underneath; opened, what to do and the text to send.
+ */
+function NotSentList({ chats }: { chats: ChatNote[] }) {
+  return (
+    <Stack gap="xs">
+      {chats.map((chat) => (
+        <Collapsible title={chat.label} description={chatReason(chat.what)} defaultOpen={false}>
+          <Stack gap="xs">
+            {chatAfterReason(chat.what) ? <Text size="xs">{chatAfterReason(chat.what)}</Text> : null}
+            <Text size="xs">{`你要做的：${chat.todo}`}</Text>
+            {chat.prompt ? (
+              <Box border radius="sm" padding="sm" background="card">
+                <Text size="xs">{chat.prompt}</Text>
+              </Box>
+            ) : null}
+          </Stack>
+        </Collapsible>
       ))}
     </Stack>
   )
@@ -296,10 +346,14 @@ function ResultView({ value }: { value: SwitchResult }) {
       </Callout>
     )
   }
+  const chats = value.chats ?? []
+  const sent = chats.filter((chat) => chatGroup(chat) === 'sent')
+  const notSent = chats.filter((chat) => chatGroup(chat) === 'not-sent')
+  const opened = value.openedSessions ?? []
   return (
     <Callout tone="success" title={`已切换到 ${value.account}`}>
       <Stack gap="sm">
-        <Text size="sm">{`打开了 ${value.opened} 个新会话。`}</Text>
+        <Text size="sm">{resultSummary(value)}</Text>
         {value.failures.length > 0 ? (
           <Stack gap="xs">
             <Text size="sm" weight="medium">{`没接上的会话（${value.failures.length}）`}</Text>
@@ -308,13 +362,52 @@ function ResultView({ value }: { value: SwitchResult }) {
         ) : null}
         {value.leftOpen.length > 0 ? (
           <Stack gap="xs">
-            <Text size="sm" weight="medium">{`请手动关闭的旧标签页（${value.leftOpen.length}）`}</Text>
+            <Text size="sm" weight="medium">{`需要你处理的会话（${value.leftOpen.length}）`}</Text>
             <NoteList notes={value.leftOpen} />
           </Stack>
+        ) : null}
+        {notSent.length > 0 ? (
+          <Stack gap="xs">
+            <Text size="sm" weight="medium">{`没发出去的聊天（${notSent.length}）`}</Text>
+            <NotSentList chats={notSent} />
+          </Stack>
+        ) : null}
+        {sent.length > 0 ? (
+          <Collapsible title={`已发交接的聊天（${sent.length}）`} defaultOpen={false}>
+            <Stack gap="xs">
+              {sent.map((chat) => (
+                <Text size="xs">{`· ${chat.label}`}</Text>
+              ))}
+            </Stack>
+          </Collapsible>
+        ) : null}
+        {opened.length > 0 ? (
+          <Collapsible title={`新开的终端会话（${opened.length}）`} defaultOpen={false}>
+            <Stack gap="xs">
+              {opened.map((session) => (
+                <Text size="xs">{`· ${session.title || 'Claude'}（${session.workspace}，${session.id}）`}</Text>
+              ))}
+            </Stack>
+          </Collapsible>
         ) : null}
       </Stack>
     </Callout>
   )
+}
+
+/** The one line at the top of a finished switch: account, chats sent and not sent, new sessions. */
+export function resultSummary(value: SwitchResult): string {
+  const chats = value.chats ?? []
+  const sent = chats.filter((chat) => chatGroup(chat) === 'sent').length
+  const notSent = chats.length - sent
+  const parts: string[] = []
+  if (sent > 0 && notSent > 0) parts.push(`${sent} 个聊天已发交接，${notSent} 个没发出去`)
+  else if (sent > 0) parts.push(`${sent} 个聊天已发交接`)
+  else if (notSent > 0) parts.push(`${notSent} 个聊天没发出去`)
+  if (value.opened > 0) parts.push(`新开了 ${value.opened} 个终端会话`)
+  const todo = value.failures.length + value.leftOpen.length
+  if (todo > 0) parts.push(`${todo} 个会话要你处理`)
+  return `已切换到 ${value.account}。${parts.length > 0 ? `${parts.join('，')}。` : ''}`
 }
 
 function Details({ account }: { account: Account }) {

@@ -21,6 +21,8 @@ export interface RunOptions {
   onSpawn?: (pid: number) => void
   /** After a timeout's SIGTERM to the process group, how long to wait before SIGKILL. Default 10 s. */
   killGraceMs?: number
+  /** Extra environment for the child, on top of childEnv(). */
+  env?: NodeJS.ProcessEnv
 }
 
 export type Runner = (command: string, args: readonly string[], options?: RunOptions) => Promise<RunResult>
@@ -68,7 +70,7 @@ export const runProcess: Runner = (command, args, options = {}) => {
     try {
       // A command that may be stopped gets its own process group, so the stop reaches its
       // children too (a Bash script's subshells), not only the script itself.
-      child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(), detached: timeoutMs !== null })
+      child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...childEnv(), ...options.env }, detached: timeoutMs !== null })
     } catch (error) {
       resolve({ code: null, stdout, stderr, failure: `无法运行 ${command}：${(error as Error).message}` })
       return

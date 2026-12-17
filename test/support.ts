@@ -152,6 +152,7 @@ exit 64
 dir="$(cd "$(dirname "$0")" && pwd)"
 echo "orca $*" >> "$dir/calls.log"
 if [ "$1" = account ]; then echo '{"ok":true,"result":{"accounts":[],"activeAccountId":null,"activeAccountIdsByRuntime":{"host":null,"wsl":{}}}}'; exit 0; fi
+if [ "$1" = terminal ] && [ "$2" = show ]; then echo '{"ok":true,"result":{"terminal":{"connected":false,"incarnationId":"inc-1","lastOutputAt":1}}}'; exit 0; fi
 if [ "$1" = terminal ]; then echo '{"ok":true,"result":{}}'; exit 0; fi
 echo '{"ok":true,"result":{"outcome":{"kind":"terminal","handle":"term_new"},"prompt":{"outcome":"handed-to-terminal"}}}'
 `

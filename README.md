@@ -2,7 +2,8 @@
 
 An [Orca](https://github.com/stablyai/orca) sidebar panel for switching the Claude Code login
 saved by [ccacc](https://github.com/geminiwen/ccacc), with each open Claude conversation handed
-over to a new session under the new account.
+over under the new account: Orca chats (bot chats included) are cleared and handed the context in the same chat, terminal
+sessions in a new terminal that replaces the old one.
 
 ## What it does
 
@@ -10,9 +11,10 @@ The panel ("ccacc 账号切换") shows a picker with every account `ccacc` has s
 `<name> · <plan>` (the logged-in one starts with `●` and ends in `(当前)`), then, in the same row,
 a refresh button, a **继承上下文** checkbox (checked by default) and the **确认切换** button.
 
-Checked, the switch hands every open Claude session over to a new one under the new account, as
-described below. Unchecked, it only runs `ccacc use <name> --close-claude`: no handoff files, no
-new sessions, and old panes and chat tabs stay as they are; the result says 没有继承上下文.
+Checked, the switch hands every open Claude session over under the new account, as described
+below. Unchecked, it only runs `ccacc use <name> --close-claude`: no handoff files, no new
+sessions, no chat is read, cleared or sent to, and old panes and chat tabs stay as they are; the
+result says 没有继承上下文.
 Under it you see the selected account's email, when its weekly limit resets and when its login
 expires, and a warning that switching closes every running Claude process on this Mac, including
 ones outside Orca. The button is disabled while a switch runs and when the current account is
@@ -84,10 +86,29 @@ Pressing **确认切换** (or **仍然切换**) runs these steps in order:
    three checks). If new sessions keep appearing it refuses the switch. A session in the final list
    that still has no handoff is listed as not handed over; one that is gone by then is not
    relaunched.
-2. **Handoff files.** For each session it reads the transcript
-   `~/.claude/projects/*/<sessionId>.jsonl` and writes a sanitized markdown copy to
-   `/tmp/ccacc-handoff/<sessionId>.md` (folder mode 700, file mode 600). This happens before the
-   switch, because the switch moves the old account's Claude history into its backup.
+2. **Handoff files.** This happens before the switch, because the switch moves the old account's
+   Claude history into its backup. Files go to `/tmp/ccacc-handoff/` (folder mode 700, file mode
+   600).
+   - **Orca chats** (Claude chats on this Mac, from `orca agent list --json`: bot chats and ordinary
+     chat tabs; Antigravity, Codex and other agents' chats, and chats on SSH or paired hosts, are
+     never touched): the plugin reads the chat's history from Orca itself
+     (`agentSession.history`), keeps only what follows the chat's last `/clear` (Orca keeps the
+     records from before it; they are what you chose to drop), scrubs it and writes
+     `chat-<orcaSessionId>-<YYYYMMDD-HHMMSS>.md` (a new file each switch). Items are kept by Orca
+     item id, in Orca's order (several items can share one sequence), exactly as Orca has them: a
+     chat handed over by an earlier switch hands over that switch's prompt and reply 已接上 like any
+     other message; the earlier file is not read. The scrub covers the logged-in account and every
+     account the chat's Claude session records (its transcript's `session-owner` lines), as for
+     terminal sessions; it is worked out once, before the switch, and reused after it, when ccacc has
+     moved those records away. Nothing about the chat changes yet. A chat with nothing after its last
+     `/clear` needs no handoff and is left alone. A chat whose history cannot be read in full (Orca
+     gave no next page, the read hit its safety limit, or Orca put a "too large" placeholder or a
+     shortened message in place of something after the last `/clear`), or whose file cannot be
+     written, is reported and never cleared. A long chat is read back only until it has
+     more text than the handoff keeps (about 100 KB); that is complete, and the file says older
+     conversation was left out.
+   - **Terminal sessions**: it reads the transcript
+     `~/.claude/projects/*/<sessionId>.jsonl` and writes `<sessionId>.md`.
 3. **Switch.** It runs `ccacc use <name> --close-claude`, which closes every `claude` process,
    swaps the login and moves the history. If that fails, the panel and a notification show the
    error and nothing is opened or closed. A switch always runs to the end once started: the plugin
@@ -95,25 +116,81 @@ Pressing **确认切换** (or **仍然切换**) runs these steps in order:
    half switched. The panel shows the switch as running and keeps the lock until ccacc exits on its
    own, then reports the result. Only read-only commands (`ccacc list --json`, the `orca` CLI calls)
    have a time limit; past it their whole process group gets SIGTERM, then SIGKILL 10 seconds later.
-4. **New sessions.** For every handoff it starts a new Claude session in the same workspace, on
-   the same kind of surface (a terminal for terminal panes, a chat for chat tabs), whose first
-   prompt is: `Read /tmp/ccacc-handoff/<sessionId>.md — it is the previous context of the work in
+4. **New terminal sessions.** For every terminal handoff it starts a new Claude session in the
+   same workspace, in a terminal, whose first prompt is: `Read /tmp/ccacc-handoff/<sessionId>.md — it is the previous context of the work in
    this worktree — then continue from where it left off.` A session counts as handed over only when
-   Orca reports the prompt as delivered (`journaled` for a chat, `handed-to-terminal` for a
-   terminal); otherwise it is listed as a failure with the prompt to send by hand, and its old pane
+   Orca reports the prompt as delivered (`handed-to-terminal`); otherwise it is listed as a failure with the prompt to send by hand, and its old pane
    stays open.
-5. **Cleanup.** Old running terminal panes whose new session got its prompt are closed. Sleeping
-   panes and old chat tabs are left alone (touching them would wake them) and listed in the result
-   for you to close. A sleeping pane cannot resume after the switch, because its transcript moved
-   with the old account, so close it rather than waking it. Which terminal, workspace and surface a
-   session has comes from the last session check before the switch. A pane is closed only if that
-   check still shows the session in the terminal it was in when its transcript was read; a session
-   that moved to another terminal (or woke up in one) meanwhile keeps every pane open and is listed
-   for you to close, because its old terminal handle may run something else by then.
-6. **Result.** The worker keeps the switch state in its storage, so a panel opened later, or after
+5. **Cleanup.** The plugin closes the old pane of every terminal session whose new session got
+   its prompt, so nothing is left for you to close. A running pane is closed by its handle. A
+   sleeping pane (it could never resume: its transcript moved with the old account) is found
+   through `orca agent show` (its Orca session and pane) and `orca terminal list`, which lists
+   sleeping panes too, and closed by its handle, only when exactly one terminal is that pane and it
+   is still asleep. Which terminal, workspace and surface a session has comes from the last session
+   check before the switch. A pane is closed only if that check still shows the session in the
+   terminal it was in when its transcript was read. A running pane is closed only when it ended
+   with Claude: `orca terminal show` says nothing runs in it any more (`connected: false`; Orca
+   started Claude there with `exec`). A pane where something still runs, typically the shell you
+   started `claude` from, is yours: the plugin neither closes it nor lists it in the result (one
+   line goes to the plugin log), and the same goes for a pane Orca cannot answer for. A sleeping
+   pane is closed only when Orca says plainly it is not connected. Only what the plugin cannot settle safely is
+   left for you, and the result says which session, what happened and what to do: a session that
+   moved to another terminal (or woke up in one) before the switch, a pane Orca refused to close.
+   A sleeping pane the plugin could not close is not listed (one line in the plugin log). A session whose new session did not open
+   keeps its old pane and is listed among the failures.
+6. **Orca chats in place.** Up to 4 chats at once, with no pause between them (the progress line
+   counts finished chats: 正在交接聊天（已完成 5/17）), the plugin does two things to each, in this
+   order, and nothing else:
+   1. It clears the chat (`agentSession.conversationCommand`, `clear`): the chat stays where it is,
+      and its next message starts a new Claude session instead of resuming the old one, whose
+      transcript is gone.
+   2. If Orca did not answer the clear with an error, it sends the handoff prompt
+      (`agentSession.send`, to the replacement chat when Orca names one): read the file and reply
+      only 已接上; send nothing to Feishu or other outside channels this turn; do not carry out
+      to-dos from the handoff.
+
+   It does not look at the chat before the clear or after the send, and it does not wait for a
+   reply: whether the chat carried on is for you to see. A clear or send that Orca refused or that
+   failed is reported, never worked around, with the text to send by hand; the other chats go on.
+   The result lists chats in their original order, not in the order they finished.
+
+   The plugin never renames or closes a chat, and never opens a new chat in place of one. A name
+   you gave the chat (Orca's name source `user`, which includes a bot's Home chat) survives the
+   clear, so whatever reaches the chat by name (a bot's Feishu bridge, for example) still does. A
+   name Orca made up itself is reset by the clear, and Orca may name the chat again from the
+   handoff prompt; that is accepted.
+
+   Chats are named by their own names everywhere (progress, result, panel): a bot chat by its title
+   in `orca bot chats --bot <bot> --all --json`, any other by the name in Orca's record store
+   (`agent-session-domain.db` in Orca's data folder, read-only through the bridge). The titles of
+   `orca agent list` and `orca agent show` are never used: there a bot chat shows its bot's name. A
+   chat neither source names is shown as 一个没有名字的聊天 with the start of its id.
+
+   `agentSession.*` are Orca internals with no public contract. The plugin reaches them through
+   `src/orca-bridge.cjs`, run as `ELECTRON_RUN_AS_NODE=1 <Orca.app>/Contents/MacOS/Orca
+   orca-bridge.cjs …` with Orca's own `RuntimeClient`, after checking that every module and export
+   it uses is there. When they are missing, or Orca cannot be reached, no chat is cleared: each one
+   is listed as not sent, with its handoff file (built from the transcript then) and the text to
+   send by hand.
+7. **Result.** The worker keeps the switch state in its storage, so a panel opened later, or after
    the worker restarted, shows it; a switch whose worker stopped midway is shown as interrupted
-   instead of leaving the panel busy. A notification and the panel show the account switched to, how many new sessions
-   opened, the sessions that could not be handed over (with the reason) and the old tabs to close.
+   instead of leaving the panel busy. A notification and the panel show the account switched to and
+   how many new sessions opened, and put each chat in one of two groups: 已发交接 (cleared and sent
+   the prompt) or 没发出去 (the clear or the send failed or was refused, or the handoff could not be
+   made). A chat with nothing after its last `/clear` is left alone and not listed. Every line that
+   asks something of you says in plain words which chat or session (by its own name, its workspace
+   or bot), what happened (with what Orca said, if anything) and what to do, for a chat: open it,
+   type `/clear`, and send the text shown under it. What Orca said in full also goes to the plugin
+   log.
+
+   The panel puts one line on top (for example 已切换到 cg-jp1。16 个聊天已发交接，2 个没发出去。),
+   then folds the lists, all closed at first: one section per chat not sent (titled by its name,
+   with the reason underneath; opened, what to do and the text to send), one for the chats sent
+   (their names) and one for the new terminal sessions. Sessions that need you are listed open.
+   Each session that needs you has three lines: where it is and what happened (「autory-service 的
+   master 工作区里，有一个 Claude 终端没有交接」: the Orca project and workspace, with the tab title
+   only when several in one workspace need telling apart, never an id), 原因 (why, and what it
+   means), and 你要做的 (an instruction to follow, such as 打开这个终端，跟 Claude 简单说一下之前在做什么).
 
 Sessions are not resumed: after the switch the old account's history is gone from
 `~/.claude/projects`, and resuming would show the old account's identity to the new one.
@@ -160,21 +237,33 @@ and `NO_COLOR=1`, and no stdin.
   A row with a `terminalId` is a **running terminal pane**. Rows without one are either a sleeping
   pane or a chat tab: Orca's plugin projection sets `terminalId` to null whenever no live terminal
   matches the pane.
-- To tell those two apart the plugin reads the transcript's most recent `entrypoint`. Orca starts its native
+- Orca chats are listed separately, by their Orca session id (`orca agent list --json`, kind
+  `chat`, agent `claude`, host `local`), and handed over in place. The Claude session each one
+  resumes from comes from its history (`providerSession`); those sessions are taken out of the
+  terminal path. A chat the plan did not take (no Orca internals, or not in the list yet) never
+  gets a new chat: it is matched to its Orca chat through `orca agent show <claude session id>`,
+  which answers with the chat's Orca session id (after the switch), and listed as not sent.
+- To tell a sleeping pane from a chat tab the plugin reads the transcript's most recent `entrypoint`. Orca starts its native
   Claude chats with `CLAUDE_CODE_ENTRYPOINT=orca` (Orca source
   `src/shared/agent-launch/startup/claude-chat-entrypoint.ts`), which Claude Code records on every
   transcript line; terminal panes run the plain CLI and record `cli`. So `orca` means **chat tab**,
   anything else means **sleeping terminal pane**.
-- New sessions are started with `orca agent launch --agent claude --worktree <selector>
-  --surface chat|terminal --prompt <text> --json`. The worker host's `agent.launch` always opens a
-  terminal (it passes `surface: 'terminal'`), so it cannot reopen a chat; the CLI's `--surface`
-  can. Old panes are closed with `orca terminal close --terminal <handle>`, because the worker
+- New terminal sessions are started with `orca agent launch --agent claude --worktree <selector>
+  --surface terminal --prompt <text> --json`. Old panes are closed with `orca terminal close --terminal <handle>`, because the worker
   host's `terminal.close` only reaches the focused workspace and terminals the plugin opened.
 
 ## The handoff file
 
-- It starts with `# previous context` and a short English note telling the new session that this is
-  the earlier conversation in this worktree and that it should continue the work.
+For an Orca chat, the file is built from Orca's stored chat history instead of the transcript,
+from the same allowlist: your messages, Claude's replies, Claude's tool calls and the start of
+their output (Orca keeps only a head of it). Reasoning, status rows, turn markers, agent starts and
+sender and device fields are never copied. Only what follows the last `/clear` is used. The rules
+below apply to both.
+
+- It starts with `# previous context` and a short English note. For a terminal session the note
+  says this is the earlier conversation in this worktree and that it should continue the work. For
+  a chat it only says this is a record of the chat's earlier conversation, for reference: the
+  chat's prompt is what tells it to read only and reply 已接上.
 - It holds only conversation content: your prompts, Claude's replies, Claude's tool calls (name and
   compact JSON input, up to 2 KB) and tool results (up to 2 KB each). Thinking blocks are skipped.
   The output is built from an allowlist, so every other record type (session owner, API requests,
@@ -201,8 +290,18 @@ and `NO_COLOR=1`, and no stdin.
   todo lists, plan mode, background shells and subagent transcripts are not carried over.
 - Identifiers split across lines or escaped in other ways (for example inside a JSON string with
   `\u` escapes) are not replaced, and names are never replaced (see above).
-- The handoff file name and the new session's first prompt contain the old session id.
-- Sessions whose transcript is missing or found twice, and sessions on SSH or paired hosts, are not
+- The handoff file name and the new session's first prompt contain the old session id (a chat's
+  file name holds its Orca session id, which stays the same).
+- In-place chat handover uses Orca internals (`agentSession.history`, `conversationCommand`,
+  `send`); an Orca update may change them. The plugin checks for them and otherwise lists every
+  chat as not sent, but a change that keeps the shape and alters the meaning would not be caught.
+- The plugin does not check that a chat it sent the prompt to replied 已接上.
+- A chat with nothing after its last `/clear` but still tied to an old Claude session (for example
+  only reasoning or status rows since) is left alone and will fail to resume after the switch.
+- A Claude tab with no transcript at all (typically one asleep for weeks, its records under another
+  account) is skipped: no handoff, not in the result or the notification, one line in the plugin
+  log. Claude agents mid-turn still stop the switch first, as described above.
+- Sessions whose transcript is found twice, and sessions on SSH or paired hosts, are not
   handed over; the result lists the local ones.
 - Orca only lists sessions it knows about. A Claude process started outside Orca is closed by the
   switch without a handoff.

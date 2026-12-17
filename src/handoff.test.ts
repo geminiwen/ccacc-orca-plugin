@@ -279,3 +279,21 @@ test('an email is also scrubbed in its form-urlencoded spelling', () => {
   assert.equal(form, 'o%27brien%2Btag%40example.test')
   assert.equal(redact(`?q=${form}&x=${encodeURIComponent(email)} ${form.toLowerCase()}`), '?q=[old-account-email]&x=[old-account-email] [old-account-email]')
 })
+
+test('chat history: only what follows the last context-cleared divider, reasoning and status rows skipped', async () => {
+  const { buildChatHandoff, itemsAfterLastClear } = await import('./handoff.ts')
+  const cleared = (sequence: number) => ({ sequence, body: { kind: 'status', presentation: 'context-cleared' } })
+  const say = (sequence: number, role: string, text: string) => ({ sequence, body: { kind: 'message', role, blocks: [{ type: 'text', text }] } })
+  const items = [say(1, 'user', 'a'), cleared(2), say(3, 'user', 'b'), cleared(4), say(6, 'assistant', 'd'), say(5, 'user', 'c')]
+  assert.deepEqual(itemsAfterLastClear(items).map((i) => i.sequence), [5, 6])
+  assert.deepEqual(itemsAfterLastClear([say(1, 'user', 'x'), cleared(2)]), [])
+  const { markdown, messages } = buildChatHandoff(
+    [...items, say(7, 'reasoning', 'secret thoughts'), { sequence: 8, body: { kind: 'status', text: 'note' } }],
+    { sessionId: 's', emails: [], accountIds: [], orgIds: [] }
+  )
+  assert.equal(messages, 2)
+  assert.match(markdown, /## User\n\nc/)
+  assert.match(markdown, /## Assistant\n\nd/)
+  assert.ok(!markdown.includes('secret thoughts') && !markdown.includes('note') && !markdown.includes('\n\na\n'))
+  assert.equal(buildChatHandoff([cleared(1)], { sessionId: 's', emails: [], accountIds: [], orgIds: [] }).messages, 0)
+})

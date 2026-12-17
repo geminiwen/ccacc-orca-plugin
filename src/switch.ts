@@ -2,9 +2,14 @@
 // `ccacc use <name> --close-claude`, then open a new session per handoff and close old running panes.
 // Every outside effect goes through `SwitchDeps`, so tests drive it with fakes.
 import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { buildHandoff, type OldIdentity } from './handoff.ts'
-import type { Account, SessionNote, SwitchResult } from './protocol.ts'
+import { buildHandoff, identifiersInTranscript, parseTranscript, type OldIdentity } from './handoff.ts'
+import { chatGroup, NOTHING_TO_DO, type Account, type ChatNote, type OpenedSession, type SessionNote, type SwitchResult } from './protocol.ts'
+
+export { NOTHING_TO_DO }
+import { chatForClaude, chatHandoffPrompt, withRealNames, closeSleepingPane, handOverChats, notSentNote, prepareChats, switchStamp, type ChatBridge, type ChatDeps, type OrcaChat } from './chat.ts'
+import { isBotHome } from './working.ts'
 import { acquireLock } from './lock.ts'
 import { failureText, stripAnsi, type Runner } from './run.ts'
 
@@ -25,6 +30,77 @@ export interface SwitchDeps {
   lockPath: string
   progress(step: string): void
   log(message: string): void
+  /** Orca's internal chat calls (see chat.ts); null or missing: no chat is handed over, each is reported. */
+  chats?: ChatBridge | null
+  /** How many chats are handed over at once (default 4). */
+  chatConcurrency?: number
+  /** Names this switch's chat handoff files (default: now, see switchStamp). */
+  stamp?: string
+  /** The home folder bots live under (~/.orca/bots); default the real one. */
+  home?: string
+}
+
+/** Which session a note is about: where it is and what it is. */
+interface NoteSource {
+  title: string
+  workspaceName: string
+  project?: string | null
+  sessionId: string
+  terminalId?: string | null
+  surface?: Surface | null
+}
+
+/** What a session is, said plainly: a terminal, a chat, or (unknown) either. */
+function sessionNoun(session: NoteSource): string {
+  if (session.surface === 'chat') return 'Claude 聊天'
+  if (session.terminalId || session.surface === 'running-pane' || session.surface === 'sleeping-pane') return 'Claude 终端'
+  return 'Claude 终端或聊天'
+}
+
+/** 「终端」, 「聊天」 or 「终端或聊天」, for what to do. */
+const shortNoun = (session: NoteSource): string => sessionNoun(session).replace(/^Claude /, '')
+
+/**
+ * A note for one session: `event` is what happened in a few words (「没有交接」), `reason` why and
+ * what it means, `todo` what to do, as an instruction. The heading is made when the switch ends
+ * (withHeadings), once it is known whether other notes share the workspace.
+ */
+function sessionNote(session: NoteSource, event: string, reason: string, todo: string): SessionNote {
+  return {
+    title: session.title,
+    workspace: session.workspaceName,
+    project: session.project ?? null,
+    reason,
+    todo,
+    id: session.sessionId.slice(0, 8),
+    noun: sessionNoun(session),
+    event
+  }
+}
+
+/** An old pane left open after its new terminal opened. */
+function oldPaneNote(session: NoteSource, noun: string, reason: string, todo: string): SessionNote {
+  return { ...sessionNote(session, '没关掉', reason, todo), noun }
+}
+
+/** If the person still wants it: tell Claude what it was doing. */
+const TELL_CLAUDE = (session: NoteSource): string =>
+  `如果还要接着用它，打开这个${shortNoun(session)}，跟 Claude 简单说一下之前在做什么；不用的话就不用管。`
+
+/**
+ * Each note's heading: 「<项目> 的 <工作区> 工作区里，有一个 Claude 终端没有交接」. The tab title
+ * is added only when more than one note names the same workspace, to tell them apart.
+ */
+export function withHeadings(notes: readonly SessionNote[]): SessionNote[] {
+  const where = (note: SessionNote) => (note.workspace ? `${note.project ? `${note.project} 的 ` : ''}${note.workspace} 工作区里，` : '')
+  const count = new Map<string, number>()
+  for (const note of notes) count.set(where(note), (count.get(where(note)) ?? 0) + 1)
+  return notes.map((note) => {
+    if (!note.event) return note
+    const which = (count.get(where(note)) ?? 0) > 1 && note.title ? `「${note.title}」` : ''
+    const noun = note.noun ?? 'Claude 终端'
+    return { ...note, heading: `${where(note)}有一个${/^[A-Za-z]/.test(noun) ? ' ' : ''}${noun}${which}${note.event}` }
+  })
 }
 
 /** Where a snapshotted session lives in Orca. */
@@ -35,6 +111,8 @@ export interface SnapshotSession {
   title: string
   workspaceId: string
   workspaceName: string
+  /** The Orca project the workspace belongs to (workspace.list), when it has one. */
+  project?: string | null
   /** The `--worktree` selector the orca CLI takes for this workspace. */
   worktreeSelector: string
   terminalId: string | null
@@ -112,9 +190,11 @@ export async function listAccounts(run: Runner, ccaccPath: string): Promise<List
 
 interface WorkspaceRow {
   id: string
+  kind?: string
   name: string
   path: string
   hostId: string | null
+  project?: string | null
 }
 
 interface AgentRow {
@@ -127,7 +207,7 @@ interface AgentRow {
 
 /** The orca CLI's `--worktree` selector for a plugin workspace id (as Orca's own plugin host maps it). */
 export function worktreeSelector(workspaceId: string): string {
-  return workspaceId.startsWith('identity:') ? workspaceId : `id:${workspaceId}`
+  return workspaceId.startsWith('identity:') || workspaceId.startsWith('folder:') ? workspaceId : `id:${workspaceId}`
 }
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -192,7 +272,7 @@ export class RefusedError extends Error {}
  * Orca's Claude sessions on this machine, with their transcripts. Refuses (throws RefusedError)
  * whenever the list may be incomplete, because a session it cannot see would be killed without a
  * handoff: a truncated workspace list, a failed or full `agents.list`, or a Claude row mid-turn
- * without a session id (a stopped one without an id is left out: closing it loses nothing). Sessions whose transcript is missing land in `skipped` and are reported.
+ * without a session id (a stopped one without an id is left out: closing it loses nothing). Sessions whose transcript is missing land in `skipped`, left out of the result.
  */
 export interface LocalAgents {
   rows: { workspace: WorkspaceRow; agents: AgentRow[] }[]
@@ -229,7 +309,7 @@ export async function listLocalAgents(deps: Pick<SwitchDeps, 'host'>): Promise<L
       // process, so it is left out. One mid-turn may be a session just starting: refuse.
       const busy = agent.state === 'working' || agent.state === 'blocked'
       if (agent.agent === 'claude' && !agent.sessionId && busy) {
-        problems.push(`${workspace.name}：Claude 会话「${agent.title?.trim() || 'Claude'}」还没有会话 ID`)
+        problems.push(`${workspace.name}：「${agent.title?.trim() || 'Claude'}」这个会话还没开始对话，插件没法给它做交接`)
       }
     }
     rowsByWorkspace.push({ workspace, agents })
@@ -258,6 +338,7 @@ export function sessionInListing(listing: LocalAgents, known: SnapshotSession): 
           title: agent.title?.trim() || 'Claude',
           workspaceId: workspace.id,
           workspaceName: workspace.name,
+          project: workspace.project?.trim() || null,
           worktreeSelector: worktreeSelector(workspace.id),
           terminalId: agent.terminalId,
           surface: classify(agent.terminalId, known.entrypoint),
@@ -273,6 +354,11 @@ export function sessionInListing(listing: LocalAgents, known: SnapshotSession): 
 export interface SkippedSession {
   sessionId: string
   note: SessionNote
+  /**
+   * No transcript at all (typically a tab asleep for weeks, its records under another account):
+   * left out of the result, one line in the plugin log.
+   */
+  quiet?: boolean
 }
 
 /** The sessions of a listing, each with its transcript; sessions that cannot be handed over land in `skipped`. */
@@ -293,19 +379,25 @@ export async function buildSessions(
       if (seen.has(sessionId)) continue
       seen.add(sessionId)
       const title = agent.title?.trim() || 'Claude'
+      const source: NoteSource = { title, workspaceName: workspace.name, project: workspace.project?.trim() || null, sessionId, terminalId: agent.terminalId }
       if (!SESSION_ID.test(sessionId)) {
-        skipped.push({ sessionId, note: { title, workspace: workspace.name, reason: '会话 ID 格式不认识' } })
+        skipped.push({ sessionId, note: sessionNote(source, '没有交接', '插件认不出这是哪一段对话，所以没法整理交接内容。', TELL_CLAUDE(source)) })
         continue
       }
       const transcripts = await findTranscripts(claudeDir, sessionId)
+      if (transcripts.length === 0) {
+        skipped.push({ sessionId, quiet: true, note: sessionNote(source, '没有交接', '没有对话记录', '') })
+        continue
+      }
       if (transcripts.length !== 1) {
         skipped.push({
           sessionId,
-          note: {
-            title,
-            workspace: workspace.name,
-            reason: transcripts.length === 0 ? '找不到会话记录文件' : `找到 ${transcripts.length} 个同名会话记录文件`
-          }
+          note: sessionNote(
+            source,
+            '没有交接',
+            `插件找到了 ${transcripts.length} 份它的对话记录，分不清该用哪一份，所以没法整理交接内容。`,
+            TELL_CLAUDE(source)
+          )
         })
         continue
       }
@@ -320,6 +412,7 @@ export async function buildSessions(
         title,
         workspaceId: workspace.id,
         workspaceName: workspace.name,
+        project: workspace.project?.trim() || null,
         worktreeSelector: worktreeSelector(workspace.id),
         terminalId: agent.terminalId,
         surface: classify(agent.terminalId, entrypoint),
@@ -426,7 +519,8 @@ async function writePrivate(dir: string, path: string, text: string): Promise<vo
 interface CliAnswer {
   ok?: boolean
   result?: {
-    outcome?: { kind?: string; handle?: string }
+    /** A chat launch answers kind `structured` with the new chat's Orca session id. */
+    outcome?: { kind?: string; handle?: string; sessionId?: string }
     prompt?: { outcome?: string }
     accounts?: unknown[]
     activeAccountId?: string | null
@@ -475,7 +569,7 @@ function parseCli(stdout: string): CliAnswer | null {
   }
 }
 
-async function runOrca(deps: SwitchDeps, args: string[]): Promise<{ ok: true; answer: CliAnswer } | { ok: false; reason: string }> {
+export async function runOrca(deps: Pick<SwitchDeps, 'run' | 'orcaPath'>, args: string[]): Promise<{ ok: true; answer: CliAnswer } | { ok: false; reason: string }> {
   const result = await deps.run(deps.orcaPath, [...args, '--json'], { timeoutMs: ORCA_TIMEOUT_MS })
   const answer = parseCli(result.stdout)
   if (result.code === 0 && answer?.ok !== false) return { ok: true, answer: answer ?? {} }
@@ -526,8 +620,8 @@ async function switchLocked(
     account: target,
     inherited: inherit,
     opened: 0,
-    failures,
-    leftOpen,
+    failures: withHeadings(failures),
+    leftOpen: withHeadings(leftOpen),
     finishedAt: Date.now(),
     ...fields
   })
@@ -602,14 +696,14 @@ async function switchLocked(
   const writeFailures = new Map<string, SessionNote>()
   // What every build so far found per session id; later builds win.
   const knownSessions = new Map<string, SnapshotSession>()
-  const lastSkipped = new Map<string, SessionNote>()
+  const lastSkipped = new Map<string, SkippedSession>()
   const build = async (from: LocalAgents) => {
     const result = await buildSessions(from, deps.claudeDir)
     for (const session of result.sessions) {
       knownSessions.set(session.sessionId, session)
       lastSkipped.delete(session.sessionId)
     }
-    for (const entry of result.skipped) lastSkipped.set(entry.sessionId, entry.note)
+    for (const entry of result.skipped) lastSkipped.set(entry.sessionId, entry)
     return result
   }
   const writeHandoffs = async (sessions: readonly SnapshotSession[]): Promise<void> => {
@@ -624,11 +718,10 @@ async function switchLocked(
         written.set(session.sessionId, path)
         writeFailures.delete(session.sessionId)
       } catch (error) {
-        writeFailures.set(session.sessionId, {
-          title: session.title,
-          workspace: session.workspaceName,
-          reason: `写交接文件失败：${(error as Error).message}`
-        })
+        writeFailures.set(
+          session.sessionId,
+          sessionNote(session, '没有交接', `交接文件没能保存（${(error as Error).message}），所以没有给它开新终端。`, TELL_CLAUDE(session))
+        )
       }
     }
   }
@@ -638,11 +731,50 @@ async function switchLocked(
   let built: Awaited<ReturnType<typeof buildSessions>>
   try {
     listing = await listLocalAgents(deps)
+  } catch (error) {
+    return refusedSnapshot(error)
+  }
+
+  // Orca chats are handed over in place (chat.ts): export each one's history now, before the
+  // switch moves anything. Nothing about a chat changes yet. Their Claude sessions are taken out of
+  // the transcript path below, so no new chat is opened for them.
+  const home = deps.home ?? homedir()
+  const workspaces = listing.rows.map((row) => row.workspace)
+  const isBot = (worktreeId: string): boolean =>
+    workspaces.some((w) => (w.id === worktreeId || `id:${w.id}` === worktreeId) && isBotHome(w, home))
+  const orcaCli = (args: string[]) => runOrca(deps, args)
+  const chatDeps: ChatDeps = {
+    bridge: deps.chats ?? null,
+    orca: orcaCli,
+    handoffDir: deps.handoffDir,
+    isBot,
+    writePrivate,
+    identity: identityBase,
+    identityOf: async (claudeSessionId) => {
+      // The same records the terminal path merges: the transcript's session-owner lines.
+      const paths = SESSION_ID.test(claudeSessionId) ? await findTranscripts(deps.claudeDir, claudeSessionId) : []
+      if (paths.length !== 1) return { emails: [], accountIds: [], orgIds: [] }
+      try {
+        return identifiersInTranscript(parseTranscript(await readFile(paths[0]!, 'utf8')))
+      } catch {
+        return { emails: [], accountIds: [], orgIds: [] }
+      }
+    },
+    stamp: deps.stamp ?? switchStamp(),
+    progress: deps.progress,
+    log: deps.log
+  }
+  const plan = await prepareChats(chatDeps)
+  const IN_PLACE = '(in place)'
+  for (const id of plan.handledClaudeIds) written.set(id, IN_PLACE)
+  if (plan.unavailable) deps.log(`chats not handed over this time: ${plan.unavailable} (${plan.detail ?? ''})`)
+
+  try {
     built = await build(listing)
   } catch (error) {
     return refusedSnapshot(error)
   }
-  await writeHandoffs(built.sessions)
+  await writeHandoffs(built.sessions.filter((session) => !plan.handledClaudeIds.has(session.sessionId)))
   // Then the light check: ids only, no transcript reading or rewriting, so the gap between the last
   // check and the kill is as short as it can be. Every id it lists must have a written handoff: an
   // id without one (new, or whose transcript was missing or unwritable before) gets one more try,
@@ -676,8 +808,9 @@ async function switchLocked(
     })
   }
   // Reconcile with the final list: what it names and has a handoff is opened again, the rest is
-  // reported. A session the final check no longer lists is neither.
-  const finalIds = listing.claudeIds
+  // reported. A session the final check no longer lists is neither. Chats handed over in place are
+  // left to step 6.
+  const finalIds = [...listing.claudeIds].filter((id) => !plan.handledClaudeIds.has(id))
   const ready: { session: SnapshotSession; path: string }[] = []
   // Every listed session with a transcript, handed over or not: their old panes are settled in step 5.
   // Terminal, surface and workspace come from the final listing, not from the round that found it.
@@ -687,7 +820,9 @@ async function switchLocked(
     const session = known ? sessionInListing(listing, known) : null
     if (session) finalById.set(id, session)
   }
-  const finalSessions = [...finalById.values()]
+  let finalSessions = [...finalById.values()]
+  // Which note belongs to which session id, so a chat found later to be reported already drops it.
+  const failureIds = new Map<SessionNote, string>()
   for (const id of finalIds) {
     const session = finalById.get(id) ?? knownSessions.get(id)
     const path = written.get(id)
@@ -695,88 +830,199 @@ async function switchLocked(
       ready.push({ session, path })
       continue
     }
-    failures.push(
+    const skippedNow = lastSkipped.get(id)
+    if (!writeFailures.has(id) && skippedNow?.quiet) {
+      // Nothing to hand over: not listed anywhere, only logged.
+      deps.log(`session ${id} (${skippedNow.note.workspace}) has no transcript: not handed over, not listed`)
+      continue
+    }
+    const failure =
       writeFailures.get(id) ??
-        lastSkipped.get(id) ?? { title: session?.title ?? 'Claude', workspace: session?.workspaceName ?? '', reason: '没写出交接文件' }
-    )
+      skippedNow?.note ??
+      sessionNote(
+        session ?? { title: 'Claude', workspaceName: '', sessionId: id },
+        '没有交接',
+        '插件没能给它整理出交接内容，所以没有给它开新终端。',
+        TELL_CLAUDE(session ?? { title: 'Claude', workspaceName: '', sessionId: id })
+      )
+    failures.push(failure)
+    failureIds.set(failure, id)
   }
+  const chatNotes: ChatNote[] = [...plan.notes]
+  // Why a chat the plan did not take was not handed over, said plainly.
+  const notTakenReason = plan.unavailable ?? '插件开始交接时它还不在 Orca 的聊天列表里'
 
   // 3. The switch itself.
   const failed = await use()
   if (failed) return done({ error: failed })
-  deps.log(`switched to ${target}; ${ready.length} handoff(s) to open`)
+  deps.log(`switched to ${target}; ${ready.length} handoff(s) to open, ${plan.ready.length} chat(s) to hand over in place`)
+
+  // After the kill: read-only questions to Orca, kept out of the gap between the last check and the kill.
+  // A chat the plan did not take is never given a new chat: it is reported with its handoff to send
+  // by hand. Which Orca chat it is, so the result can name it, is asked only when there is one.
+  const chatOf = new Map<string, OrcaChat>()
+  const alreadyReported = new Set<string>()
+  if (plan.unmappedOrcaIds.size > 0 || ready.some(({ session }) => session.surface === 'chat') || plan.unavailable !== null) {
+    deps.progress('查找这些聊天在 Orca 里是哪个')
+    for (const id of finalIds) {
+      const session = finalById.get(id) ?? knownSessions.get(id)
+      if (session && session.surface !== 'chat') continue
+      const chat = await chatForClaude(orcaCli, id, isBot)
+      if (!chat) continue
+      // Already reported when its handoff was made (or could not be).
+      if (plan.unmappedOrcaIds.has(chat.orcaSessionId)) alreadyReported.add(id)
+      else chatOf.set(id, chat)
+    }
+    const named = await withRealNames(chatDeps, [...chatOf.values()])
+    for (const [id, chat] of chatOf) chatOf.set(id, named.find((c) => c.orcaSessionId === chat.orcaSessionId) ?? chat)
+  }
+  for (let i = ready.length - 1; i >= 0; i--) {
+    const { session, path } = ready[i]!
+    const chat = chatOf.get(session.sessionId)
+    if (session.surface !== 'chat' && !chat && !alreadyReported.has(session.sessionId)) continue
+    ready.splice(i, 1)
+    if (alreadyReported.has(session.sessionId)) continue
+    alreadyReported.add(session.sessionId)
+    if (chat) {
+      chatNotes.push(notSentNote(chat, `${notTakenReason}，所以没有清空它`, null, path))
+    } else {
+      failures.push(
+        sessionNote(
+          { ...session, surface: 'chat' },
+          '没发交接',
+          `${notTakenReason}，插件也没在 Orca 里找到这个聊天，所以没有清空它。切换账号后，它原来的对话接不上了，这个聊天下一条消息进来会报错。`,
+          `打开这个聊天，输入 /clear，再把这段话发给它：${chatHandoffPrompt(path)}`
+        )
+      )
+    }
+  }
+  if (alreadyReported.size > 0) {
+    finalSessions = finalSessions.filter((session) => !alreadyReported.has(session.sessionId))
+    for (let i = failures.length - 1; i >= 0; i--) if (alreadyReported.has(failureIds.get(failures[i]!) ?? '')) failures.splice(i, 1)
+  }
+
+  const launch = async (worktree: string, prompt: string): Promise<{ ok: true } | { ok: false; reason: string; opened: boolean }> => {
+    const answer = await runOrca(deps, ['agent', 'launch', '--agent', 'claude', '--worktree', worktree, '--surface', 'terminal', '--prompt', prompt])
+    if (!answer.ok) return { ok: false, reason: answer.reason, opened: false }
+    const promptOutcome = answer.answer.result?.prompt?.outcome
+    if (!promptOutcome || !DELIVERED_PROMPT.has(promptOutcome)) {
+      return { ok: false, reason: promptOutcome ?? '没有结果', opened: true }
+    }
+    return { ok: true }
+  }
 
   // 4. A new session per handoff, on the surface the old one used.
   let opened = 0
   const launched: SnapshotSession[] = []
+  const openedSessions: OpenedSession[] = []
   for (const { session, path } of ready) {
     deps.progress(`打开新会话：${session.title}`)
-    const surface = session.surface === 'chat' ? 'chat' : 'terminal'
-    const answer = await runOrca(deps, [
-      'agent',
-      'launch',
-      '--agent',
-      'claude',
-      '--worktree',
-      session.worktreeSelector,
-      '--surface',
-      surface,
-      '--prompt',
-      handoffPrompt(path)
-    ])
+    const firstPrompt = handoffPrompt(path)
+    const answer = await launch(session.worktreeSelector, firstPrompt)
     if (!answer.ok) {
-      failures.push({ title: session.title, workspace: session.workspaceName, reason: `新会话没有打开：${answer.reason}` })
-      continue
-    }
-    const promptOutcome = answer.answer.result?.prompt?.outcome
-    if (!promptOutcome || !DELIVERED_PROMPT.has(promptOutcome)) {
-      failures.push({
-        title: session.title,
-        workspace: session.workspaceName,
-        reason: `新会话打开了，但交接提示没有送到（${promptOutcome ?? '没有结果'}），请在新会话里手动发：${handoffPrompt(path)}`
-      })
+      failures.push(
+        answer.opened
+          ? sessionNote(
+              session,
+              '没接上',
+              `插件在同一个工作区开了一个新的 Claude 终端，但交接提示没送进去（${answer.reason}）。旧终端还留着。`,
+              `打开新开的那个 Claude 终端，把这段话发给它：${firstPrompt}`
+            )
+          : sessionNote(
+              session,
+              '没接上',
+              `插件没能给它开新的 Claude 终端（${answer.reason}）。旧终端还留着。`,
+              `如果还要接着用它，自己开一个新的 Claude 终端，把这段话发给它：${firstPrompt}`
+            )
+      )
       continue
     }
     opened++
     launched.push(session)
-    const kind = answer.answer.result?.outcome?.kind
-    if (surface === 'chat' && kind && kind !== 'chat') {
-      deps.log(`chat launch for ${session.sessionId} fell back to ${kind}`)
-    }
+    openedSessions.push({ title: session.title, workspace: session.workspaceName, id: session.sessionId.slice(0, 8) })
   }
 
-  // 5. Close the old running panes whose work moved on; leave sleeping panes and chats alone.
+  // 5. Close the old panes whose work moved on: running ones, and sleeping ones (their transcript
+  // moved with the old account, so they could never resume). Only what the plugin cannot settle
+  // safely is left for the person, with what happened and what to do.
   for (const session of finalSessions) {
-    const note = { title: session.title, workspace: session.workspaceName }
     // Every final session carries terminalAtHandoff; null there (a sleeping pane then) counts too.
     const moved = session.terminalAtHandoff !== undefined && session.terminalAtHandoff !== session.terminalId
+    const wasLaunched = launched.includes(session)
+    // A session whose new one did not open is already among the failures; its old pane stays.
+    if (!wasLaunched) continue
     if (session.surface === 'running-pane' && moved) {
       // Its old handle may run something else by now, and the new one was never checked.
-      leftOpen.push({ ...note, reason: '切换前这个会话换了终端，为免关错没有关它，请确认后手动关闭' })
-    } else if (session.surface === 'running-pane' && session.terminalId && launched.includes(session)) {
+      leftOpen.push(
+        oldPaneNote(
+          session,
+          '旧的 Claude 终端',
+          '新终端已经开好了。但切换前它换到了另一个终端，插件怕关错，就没有关原来那个。',
+          '看一眼那个旧终端里跑的是什么，确实是这段旧对话的话，把它关掉。'
+        )
+      )
+    } else if (session.surface === 'running-pane' && session.terminalId) {
+      // Closed only when it ended with Claude (Orca ran Claude in it with exec). A pane still running
+      // something (the shell the person started Claude from) is theirs: not closed, not reported.
+      const ended = paneEnded(await paneMark(deps, session.terminalId))
+      if (!ended.ok) {
+        deps.log(`old terminal ${session.terminalId} of ${session.sessionId} left as it is: ${ended.reason}`)
+        continue
+      }
       const closed = await runOrca(deps, ['terminal', 'close', '--terminal', session.terminalId])
-      if (!closed.ok) leftOpen.push({ ...note, reason: `旧终端没关掉：${closed.reason}` })
-    } else if (session.surface === 'chat') {
-      leftOpen.push({ ...note, reason: '旧的聊天标签页' })
+      if (!closed.ok) {
+        leftOpen.push(oldPaneNote(session, '旧的 Claude 终端', `新终端已经开好了，但旧终端没能关掉（${closed.reason}）。`, '把这个旧终端关掉。'))
+      }
     } else if (session.surface === 'sleeping-pane') {
-      leftOpen.push({
-        ...note,
-        reason: '旧的休眠终端：会话记录已随旧账号移走，唤醒后接不上原来的对话，请直接关闭'
-      })
-    } else {
-      leftOpen.push({ ...note, reason: '旧终端（新会话没接上，所以保留）' })
+      // A sleeping pane left open is not listed: only logged.
+      const closed = await closeSleepingPane(orcaCli, session.sessionId)
+      if (!closed.ok) deps.log(`sleeping pane of ${session.sessionId} left open: ${closed.reason}`)
     }
   }
 
-  return done({ ok: true, opened })
+  // 6. Orca chats in place: clear, then send the handoff prompt, one after another.
+  chatNotes.push(...(await handOverChats(chatDeps, plan.ready, { concurrency: deps.chatConcurrency })))
+  for (const chat of chatNotes) if (chat.detail) deps.log(`chat ${chat.orcaSessionId} ${chat.status}: ${chat.detail}`)
+
+  return done({ ok: true, opened, openedSessions, chats: chatNotes })
+}
+
+/** How a terminal looks now: `orca terminal show`. */
+export interface PaneMark {
+  connected: boolean
+}
+
+async function paneMark(deps: SwitchDeps, handle: string): Promise<PaneMark | null> {
+  const answer = await runOrca(deps, ['terminal', 'show', '--terminal', handle])
+  if (!answer.ok) return null
+  const result = answer.answer.result as { terminal?: Record<string, unknown> } & Record<string, unknown>
+  const row = (result?.terminal ?? result) as Record<string, unknown> | undefined
+  if (!row || typeof row !== 'object' || typeof row.connected !== 'boolean') return null
+  return { connected: row.connected }
+}
+
+/**
+ * Whether an old running pane ended with Claude: Orca says nothing runs in it any more. A pane still
+ * running something (a shell Claude was started from), or one Orca cannot answer for, is not the
+ * plugin's to close.
+ */
+export function paneEnded(now: PaneMark | null): { ok: true } | { ok: false; reason: string } {
+  if (!now) return { ok: false, reason: 'its state cannot be read' }
+  if (now.connected) return { ok: false, reason: 'something still runs in it' }
+  return { ok: true }
 }
 
 /** One line for the notification. */
 export function summarize(result: SwitchResult): string {
   if (!result.ok) return result.error ?? '切换失败'
   if (result.inherited === false) return `已切换到 ${result.account}，没有继承上下文`
-  const parts = [`已切换到 ${result.account}`, `打开了 ${result.opened} 个新会话`]
-  if (result.failures.length > 0) parts.push(`${result.failures.length} 个没接上`)
-  if (result.leftOpen.length > 0) parts.push(`${result.leftOpen.length} 个旧标签页待手动关闭`)
-  return parts.join('，')
+  const groups = (result.chats ?? []).map(chatGroup)
+  const sent = groups.filter((g) => g === 'sent').length
+  const notSent = groups.length - sent
+  const parts = [`已切换到 ${result.account}`, `新开了 ${result.opened} 个会话`]
+  if (sent > 0) parts.push(`${sent} 个聊天已发交接`)
+  if (notSent > 0) parts.push(`${notSent} 个聊天没发出去`)
+  const todo = result.failures.length + result.leftOpen.length
+  if (todo > 0) parts.push(`有 ${todo} 个会话要你处理`)
+  return `${parts.join('，')}${notSent + todo > 0 ? '，详情见面板' : ''}`
 }

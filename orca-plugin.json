@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "ccacc-switcher",
   "name": "ccacc 账号切换",
-  "version": "0.1.3",
-  "description": "Switch the Claude Code login saved by ccacc from a sidebar panel, and hand each open Claude conversation over to a new session under the new account.",
+  "version": "0.1.4",
+  "description": "Switch the Claude Code login saved by ccacc from a sidebar panel, and hand each open Claude conversation over under the new account: Orca chats in place, terminal sessions in a new terminal.",
   "author": {
     "name": "geminiwen"
   },

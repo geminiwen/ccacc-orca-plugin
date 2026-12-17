@@ -16,8 +16,57 @@ const DONE: SwitchResult = {
   ok: true,
   account: 'home',
   opened: 2,
-  failures: [{ title: 'Lost one', workspace: 'wt-two', reason: '找不到会话记录文件' }],
-  leftOpen: [{ title: 'Chat about docs', workspace: 'wt-two', reason: '旧的聊天标签页' }],
+  openedSessions: [
+    { title: 'Fix login', workspace: 'wt-one', id: '10000000' },
+    { title: 'Old plan', workspace: 'wt-one', id: '20000000' }
+  ],
+  failures: [
+    {
+      title: 'Lost one',
+      workspace: 'master',
+      project: 'autory-service',
+      heading: 'autory-service 的 master 工作区里，有一个 Claude 终端没有交接',
+      reason: '插件没找到它之前的对话记录，所以没法整理交接内容。',
+      todo: '如果还要接着用它，打开这个终端，跟 Claude 简单说一下之前在做什么；不用的话就不用管。',
+      id: '40000000'
+    }
+  ],
+  // A result saved before 0.1.4 has no heading: shown by title, workspace and id.
+  leftOpen: [{ title: 'Old plan', workspace: 'wt-one', reason: '插件没关掉原来那个休眠的终端', todo: '直接关掉它，不要唤醒。', id: '20000000' }],
+  chats: [
+    {
+      label: '开发温 的聊天「Home」',
+      title: 'Home',
+      workspace: '开发温',
+      bot: true,
+      orcaSessionId: '73b2ffd8-0000-4000-8000-000000000000',
+      status: 'sent',
+      what: '已发交接：清空后把交接的话发给了它。',
+      todo: '不用处理。'
+    },
+    {
+      label: 'main 里的聊天「修登录」',
+      title: '修登录',
+      workspace: 'main',
+      bot: false,
+      orcaSessionId: 'b85511d9-0000-4000-8000-000000000000',
+      status: 'not-sent',
+      what: '没发出去：已经清空了，但交接的话没发进去（原因：refused）。现在它不记得之前在做什么。',
+      todo: '请打开这个聊天，把下面这段话发给它。',
+      handoffPath: '/tmp/ccacc-handoff/chat-b85511d9.md',
+      prompt: '这是账号切换后的上下文交接，这一轮只做一件事：读取 /tmp/ccacc-handoff/chat-b85511d9.md'
+    },
+    {
+      label: 'main 里的聊天「查日志」',
+      title: '查日志',
+      workspace: 'main',
+      bot: false,
+      orcaSessionId: 'd0000000-0000-4000-8000-000000000000',
+      status: 'sent',
+      what: '已发交接：清空后把交接的话发给了它。',
+      todo: '不用处理。'
+    }
+  ],
   finishedAt: 1
 }
 
@@ -117,8 +166,38 @@ test('busy while switching, then shows the result', async () => {
 
   await panel.post('ccacc.switch.finished', DONE)
   assert.ok(panel.find({ text: /已切换到 home/ }))
-  assert.ok(panel.find({ text: /Lost one（wt-two）：找不到会话记录文件/ }))
-  assert.ok(panel.find({ text: /Chat about docs（wt-two）：旧的聊天标签页/ }))
+  // One line on top; chats and new sessions in folded sections.
+  assert.ok(panel.find({ text: '已切换到 home。2 个聊天已发交接，1 个没发出去，新开了 2 个终端会话，2 个会话要你处理。' }))
+  // Each line says which session, what happened and what to do.
+  assert.ok(panel.find({ text: '· autory-service 的 master 工作区里，有一个 Claude 终端没有交接' }))
+  assert.ok(panel.find({ text: '原因：插件没找到它之前的对话记录，所以没法整理交接内容。' }))
+  assert.ok(panel.find({ text: '你要做的：如果还要接着用它，打开这个终端，跟 Claude 简单说一下之前在做什么；不用的话就不用管。' }))
+  assert.ok(!panel.find({ text: /40000000/ }))
+  assert.ok(panel.find({ text: /需要你处理的会话（1）/ }))
+  assert.ok(panel.find({ text: /Old plan（wt-one，20000000）/ }))
+  assert.ok(panel.find({ text: '你要做的：直接关掉它，不要唤醒。' }))
+  assert.ok(panel.find({ text: /没发出去的聊天（1）/ }))
+  const folds = panel.findAll({ type: 'Collapsible' })
+  assert.deepEqual(
+    folds.map((c) => [c.props.title, c.props.description ?? null]),
+    [
+      ['main 里的聊天「修登录」', '已经清空了，但交接的话没发进去（原因：refused）。'],
+      ['已发交接的聊天（2）', null],
+      ['新开的终端会话（2）', null]
+    ]
+  )
+  // Folded by default: none of them opens on its own.
+  for (const fold of folds) assert.ok(fold.props.defaultOpen !== true && fold.props.open !== true, String(fold.props.title))
+  // Inside the chat's section: what it means, what to do, and the text to send.
+  const [notSent, sentFold, openedFold] = folds
+  const inside = (fold: typeof notSent) => JSON.stringify(fold)
+  assert.match(inside(notSent!), /你要做的：请打开这个聊天，把下面这段话发给它。/)
+  assert.match(inside(notSent!), /这是账号切换后的上下文交接/)
+  assert.match(inside(sentFold!), /· 开发温 的聊天「Home」/)
+  assert.match(inside(sentFold!), /· main 里的聊天「查日志」/)
+  assert.match(inside(openedFold!), /· Fix login（wt-one，10000000）/)
+  for (const gone of [/需要你确认/, /另开了新聊天/, /没有动的聊天/, /已在原聊天里接上/]) assert.ok(!panel.find({ text: gone }))
+  assert.ok(!panel.find({ text: /手动关闭的旧标签页/ }))
   assert.equal(panel.find(switchButton)?.disabled, false)
 })
 

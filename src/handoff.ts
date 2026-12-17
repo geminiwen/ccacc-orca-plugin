@@ -34,6 +34,19 @@ export const PLACEHOLDER_SESSION = '[old-session-id]'
 /** Matches any placeholder above; redaction never looks inside one. */
 const PLACEHOLDER_PATTERN = '\\[old-(?:account-email|account-id|org-id|session-id)\\]'
 
+/**
+ * The header of a chat's handoff file. The chat's prompt says what to do (read only, reply
+ * 已接上); the file only says what it is, never to carry on.
+ */
+export const CHAT_HANDOFF_HEADER = [
+  '# previous context',
+  '',
+  "This is a record of this chat's earlier conversation, from before the account switch. It is",
+  'for reference only. Tool results are shortened and some identifiers are replaced with',
+  'placeholders in square brackets.',
+  ''
+].join('\n')
+
 export const OMITTED_NOTE = '(earlier conversation omitted)'
 
 export const HANDOFF_HEADER = [
@@ -198,7 +211,7 @@ function compactJson(value: Json | undefined): string {
 }
 
 /** A fenced block whose fence is longer than any backtick run inside. */
-function fenced(text: string): string {
+export function fenced(text: string): string {
   const longest = Math.max(2, ...Array.from(text.matchAll(/`+/g), (m) => m[0].length))
   const fence = '`'.repeat(longest + 1)
   return `${fence}\n${text}\n${fence}`
@@ -316,4 +329,115 @@ export function buildHandoff(
   // pass over the whole body: it could only grow already-capped tool results.
   const body = [HANDOFF_HEADER, ...(omitted ? [OMITTED_NOTE] : []), ...kept].join('\n\n')
   return { markdown: `${body}\n`, messages: kept.length, omitted }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Orca chat history (agentSession.history items) instead of a Claude transcript
+
+/** One item of an Orca chat's stored history: its sequence and its body as Orca keeps it. */
+export interface ChatHistoryItem {
+  sequence: number
+  body: unknown
+  itemId?: string
+  /** Its place in Orca's order; several items can share a sequence. */
+  order?: number
+}
+
+/** Whether an item is the divider Orca writes when the chat's context is cleared (/clear). */
+export function isContextCleared(item: ChatHistoryItem): boolean {
+  return isObject(item.body) && item.body.kind === 'status' && item.body.presentation === 'context-cleared'
+}
+
+/** Orca's order: by sequence, then by the order Orca gave items that share one. */
+function inOrcaOrder(items: readonly ChatHistoryItem[]): ChatHistoryItem[] {
+  return items
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => a.item.sequence - b.item.sequence || (a.item.order ?? a.index) - (b.item.order ?? b.index))
+    .map(({ item }) => item)
+}
+
+/**
+ * The items after the last context-cleared divider, in Orca's order. Orca keeps the records from
+ * before a /clear; they are what the person chose to drop, so they never reach a handoff.
+ */
+export function itemsAfterLastClear(items: readonly ChatHistoryItem[]): ChatHistoryItem[] {
+  const sorted = inOrcaOrder(items)
+  let start = 0
+  sorted.forEach((item, index) => {
+    if (isContextCleared(item)) start = index + 1
+  })
+  return sorted.slice(start)
+}
+
+/** The sequence of the last context-cleared divider, or null. */
+export function lastClearSequence(items: readonly ChatHistoryItem[]): number | null {
+  let last: number | null = null
+  for (const item of items) if (isContextCleared(item) && (last === null || item.sequence > last)) last = item.sequence
+  return last
+}
+
+function blockTexts(blocks: Json | undefined): string[] {
+  if (!Array.isArray(blocks)) return []
+  const out: string[] = []
+  for (const block of blocks) {
+    if (isObject(block) && block.type === 'text' && typeof block.text === 'string' && block.text.trim()) out.push(block.text)
+  }
+  return out
+}
+
+/**
+ * Renders chat items like a transcript, from an allowlist: user and assistant messages (text
+ * blocks), and tool calls (name, compact input, the start of their output). Reasoning, status rows,
+ * turn markers, agent starts and every other kind are skipped; sender and device fields are never read.
+ */
+export function chatChunks(
+  items: readonly ChatHistoryItem[],
+  redact: (text: string) => string,
+  options: HandoffOptions = {}
+): Chunk[] {
+  const maxResult = options.maxToolResultBytes ?? DEFAULT_MAX_TOOL_RESULT_BYTES
+  const maxInput = options.maxToolInputBytes ?? DEFAULT_MAX_TOOL_INPUT_BYTES
+  const chunks: Chunk[] = []
+  for (const item of items) {
+    const body = item.body
+    if (!isObject(body)) continue
+    if (body.kind === 'message') {
+      const texts = blockTexts(body.blocks).map(redact)
+      if (texts.length === 0) continue
+      if (body.role === 'user') chunks.push(`## User\n\n${texts.join('\n\n')}`)
+      else if (body.role === 'assistant') chunks.push(`## Assistant\n\n${texts.join('\n\n')}`)
+      // reasoning and any other role: skipped, like thinking blocks in a transcript.
+      continue
+    }
+    if (body.kind === 'tool-call') {
+      const name = typeof body.name === 'string' ? redact(body.name) : 'tool'
+      const input = truncate(redact(compactJson(body.input)), maxInput)
+      const parts = [`**Tool call** \`${name}\`\n\n${fenced(input)}`]
+      const output = isObject(body.output) ? body.output.head : body.output
+      if (typeof output === 'string' && output.trim()) {
+        parts.push(`**Tool result**\n\n${fenced(truncate(redact(output), maxResult))}`)
+      }
+      chunks.push(`## Assistant\n\n${parts.join('\n\n')}`)
+    }
+  }
+  return chunks
+}
+
+/**
+ * The handoff markdown for an Orca chat: only what follows the last /clear, scrubbed like a
+ * transcript handoff and cut to the newest ~100 KB. `messages` 0 means there is nothing to hand
+ * over. A chat handed over before holds that handoff (the message carrying it, and the reply
+ * 已接上) like any other conversation: it is handed over again as it is.
+ */
+export function buildChatHandoff(
+  items: readonly ChatHistoryItem[],
+  identity: OldIdentity,
+  options: HandoffOptions & { omittedBefore?: boolean } = {}
+): { markdown: string; messages: number; omitted: boolean } {
+  const redact = makeRedactor(identity)
+  const chunks = chatChunks(itemsAfterLastClear(items), redact, options)
+  const kept = keepNewest(chunks, options.maxConversationBytes ?? DEFAULT_MAX_CONVERSATION_BYTES)
+  const omitted = kept.omitted || options.omittedBefore === true
+  const body = [CHAT_HANDOFF_HEADER, ...(omitted ? [OMITTED_NOTE] : []), ...kept.kept].join('\n\n')
+  return { markdown: `${body}\n`, messages: kept.kept.length, omitted }
 }

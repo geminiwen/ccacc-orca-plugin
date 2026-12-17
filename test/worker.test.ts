@@ -12,6 +12,8 @@ function setup() {
   const env = makeClaudeDir()
   const clis = makeFakeClis(env.root)
   process.env.CLAUDE_CONFIG_DIR = env.claudeDir
+  // No real Orca app: the chat bridge finds no internals and chats get new chats, as before 0.1.3.
+  process.env.CCACC_ORCA_EXEC = join(env.root, 'NoOrca.app', 'Contents', 'MacOS', 'NoOrca')
   const host = mockHost({
     settings: { ccaccPath: clis.ccacc, orcaPath: clis.orca, handoffDir: env.handoffDir },
     results: {
@@ -134,14 +136,15 @@ test('switch: runs ccacc use, opens new sessions with the orca CLI, closes the r
   assert.deepEqual(await worker.request('ccacc.switch', { name: 'home', force: true }), { started: true })
   const result = await finished(worker)
   assert.equal(result.ok, true)
-  assert.equal(result.opened, 3)
+  // Two terminals; the chat gets no new chat (no Orca internals here), it is listed instead.
+  assert.equal(result.opened, 2)
 
   const calls = readFileSync(clis.log, 'utf8').trim().split('\n')
   assert.equal(calls[0], 'ccacc list --json')
   assert.equal(calls[1], 'orca account list --agent claude --json')
   assert.equal(calls[2], 'ccacc use home --close-claude')
-  assert.equal(calls.filter((c) => c.startsWith('orca agent launch --agent claude')).length, 3)
-  assert.equal(calls[calls.length - 1], 'orca terminal close --terminal term_running --json')
+  assert.equal(calls.filter((c) => c.startsWith('orca agent launch --agent claude')).length, 2)
+  assert.ok(calls.includes('orca terminal close --terminal term_running --json'))
 
   const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
   assert.equal(notes.length, 1)

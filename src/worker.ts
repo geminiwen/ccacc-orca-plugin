@@ -8,6 +8,7 @@ import { childPath, expandHome, runProcess } from './run.ts'
 import { liveLock } from './lock.ts'
 import { listAccounts, lockHeldMessage, performSwitch, summarize } from './switch.ts'
 import { listWorkingAgents } from './working.ts'
+import { orcaAppPaths, orcaBridge } from './chat.ts'
 
 export const DEFAULT_CCACC_PATH = '~/.local/bin/ccacc'
 export const DEFAULT_HANDOFF_DIR = '/tmp/ccacc-handoff'
@@ -227,6 +228,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         claudeDir: claude.dir,
         claudeJsonPath: claude.json,
         lockPath: lockPathFor(config.handoffDir),
+        // CCACC_ORCA_EXEC: tests point it at an app that is not there, so no real Orca is touched.
+        chats: orcaBridge(runProcess, orcaAppPaths(process.env.CCACC_ORCA_EXEC || process.execPath)),
         progress: (step) => {
           current.step = step
           orca.panels.post('ccacc.switch.progress', { step })

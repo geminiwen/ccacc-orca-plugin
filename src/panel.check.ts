@@ -63,8 +63,198 @@ export default defineCheck({
         ok: true,
         account: 'home',
         opened: 2,
-        failures: [{ title: 'Lost one', workspace: 'wt-two', reason: '找不到会话记录文件' }],
-        leftOpen: [{ title: 'Chat about docs', workspace: 'wt-two', reason: '旧的聊天标签页' }],
+        openedSessions: [
+          { title: 'Fix login', workspace: 'wt-one', id: '10000000' },
+          { title: 'Old plan', workspace: 'wt-one', id: '20000000' }
+        ],
+        failures: [
+          {
+            title: 'Lost one',
+            workspace: 'master',
+            project: 'autory-service',
+            id: '40000000',
+            heading: 'autory-service 的 master 工作区里，有一个 Claude 终端没有交接',
+            reason: '插件没找到它之前的对话记录，所以没法整理交接内容。',
+            todo: '如果还要接着用它，打开这个终端，跟 Claude 简单说一下之前在做什么；不用的话就不用管。'
+          }
+        ],
+        leftOpen: [],
+        chats: [
+          {
+            label: '办公电脑温 的聊天「吴航」',
+            title: '吴航',
+            workspace: '办公电脑温',
+            bot: true,
+            orcaSessionId: 'a0000000-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: 'main 里的聊天「产品讨论」',
+            title: '产品讨论',
+            workspace: 'main',
+            bot: false,
+            orcaSessionId: 'a0000001-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: '办公电脑温 的聊天「周报」',
+            title: '周报',
+            workspace: '办公电脑温',
+            bot: true,
+            orcaSessionId: 'a0000002-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: 'main 里的聊天「客服群」',
+            title: '客服群',
+            workspace: 'main',
+            bot: false,
+            orcaSessionId: 'a0000003-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: '办公电脑温 的聊天「Home」',
+            title: 'Home',
+            workspace: '办公电脑温',
+            bot: true,
+            orcaSessionId: 'a0000004-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: 'main 里的聊天「修复登录」',
+            title: '修复登录',
+            workspace: 'main',
+            bot: false,
+            orcaSessionId: 'a0000005-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: '办公电脑温 的聊天「查日志」',
+            title: '查日志',
+            workspace: '办公电脑温',
+            bot: true,
+            orcaSessionId: 'a0000006-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: 'main 里的聊天「发版」',
+            title: '发版',
+            workspace: 'main',
+            bot: false,
+            orcaSessionId: 'a0000007-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: '办公电脑温 的聊天「设计评审」',
+            title: '设计评审',
+            workspace: '办公电脑温',
+            bot: true,
+            orcaSessionId: 'a0000008-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: 'main 里的聊天「数据看板」',
+            title: '数据看板',
+            workspace: 'main',
+            bot: false,
+            orcaSessionId: 'a0000009-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: '办公电脑温 的聊天「招聘」',
+            title: '招聘',
+            workspace: '办公电脑温',
+            bot: true,
+            orcaSessionId: 'a0000010-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: 'main 里的聊天「值班」',
+            title: '值班',
+            workspace: 'main',
+            bot: false,
+            orcaSessionId: 'a0000011-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: '办公电脑温 的聊天「Home」',
+            title: 'Home',
+            workspace: '办公电脑温',
+            bot: true,
+            orcaSessionId: 'a0000012-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: 'main 里的聊天「读论文」',
+            title: '读论文',
+            workspace: 'main',
+            bot: false,
+            orcaSessionId: 'a0000013-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: '股票温 的聊天「盘后复盘」',
+            title: '盘后复盘',
+            workspace: '股票温',
+            bot: true,
+            orcaSessionId: 'b2000000-0000-4000-8000-000000000000',
+            status: 'not-sent',
+            what: '没发出去：清空它的时候出错了，所以交接的话也没发（原因：agent busy）。切换账号后，它原来的对话接不上了，这个聊天下一条消息进来会报错。',
+            todo: '请打开这个聊天，输入 /clear，再把下面这段话发给它。',
+            handoffPath: '/tmp/ccacc-handoff/chat-b2000000.md',
+            prompt: '这是账号切换后的上下文交接，这一轮只做一件事：\n读取 /tmp/ccacc-handoff/chat-b2000000.md（这个聊天在切换账号之前的对话记录），读完只回复一句「已接上」。'
+          },
+          {
+            label: '开发温 的聊天「Home」',
+            title: 'Home',
+            workspace: '开发温',
+            bot: true,
+            orcaSessionId: '73b2ffd8-0000-4000-8000-000000000000',
+            status: 'sent',
+            what: '已发交接：清空后把交接的话发给了它。',
+            todo: '不用处理。'
+          },
+          {
+            label: 'main 里的聊天「修登录」',
+            title: '修登录',
+            workspace: 'main',
+            bot: false,
+            orcaSessionId: 'b85511d9-0000-4000-8000-000000000000',
+            status: 'not-sent',
+            what: '没发出去：已经清空了，但交接的话没发进去（原因：agent_send_unverified_lineage）。现在它不记得之前在做什么。',
+            todo: '请打开这个聊天，把下面这段话发给它。',
+            handoffPath: '/tmp/ccacc-handoff/chat-b85511d9.md',
+            prompt: '这是账号切换后的上下文交接，这一轮只做一件事：\n读取 /tmp/ccacc-handoff/chat-b85511d9.md（这个聊天在切换账号之前的对话记录），读完只回复一句「已接上」。'
+          }
+        ],
         finishedAt: 1
         }
       }
