@@ -121,6 +121,7 @@ interface AgentRow {
   terminalId: string | null
   title: string | null
   agent: string | null
+  state?: string
   sessionId?: string | null
 }
 
@@ -190,8 +191,8 @@ export class RefusedError extends Error {}
 /**
  * Orca's Claude sessions on this machine, with their transcripts. Refuses (throws RefusedError)
  * whenever the list may be incomplete, because a session it cannot see would be killed without a
- * handoff: a truncated workspace list, a failed or full `agents.list`, or a Claude row without a
- * session id. Sessions whose transcript is missing land in `skipped` and are reported.
+ * handoff: a truncated workspace list, a failed or full `agents.list`, or a Claude row mid-turn
+ * without a session id (a stopped one without an id is left out: closing it loses nothing). Sessions whose transcript is missing land in `skipped` and are reported.
  */
 export interface LocalAgents {
   rows: { workspace: WorkspaceRow; agents: AgentRow[] }[]
@@ -224,7 +225,10 @@ export async function listLocalAgents(deps: Pick<SwitchDeps, 'host'>): Promise<L
       problems.push(`${workspace.name}：agent 数量达到 Orca 的上限 ${AGENTS_LIST_CAP}，可能有会话没列出来`)
     }
     for (const agent of agents) {
-      if (agent.agent === 'claude' && !agent.sessionId) {
+      // A stopped session without an id has nothing running to lose: the kill only ends an idle
+      // process, so it is left out. One mid-turn may be a session just starting: refuse.
+      const busy = agent.state === 'working' || agent.state === 'blocked'
+      if (agent.agent === 'claude' && !agent.sessionId && busy) {
         problems.push(`${workspace.name}：Claude 会话「${agent.title?.trim() || 'Claude'}」还没有会话 ID`)
       }
     }

@@ -69,8 +69,11 @@ Pressing **确认切换** (or **仍然切换**) runs these steps in order:
      (`orca account list --agent claude --json` names an active account), or that cannot be read.
      ccacc only swaps the system default login, so new sessions would not use the new account;
    - Orca's session list may be incomplete: the workspace list is truncated, `agents.list` fails for
-     a local workspace or returns Orca's 50-row cap, or a Claude session has no session id yet. Such
-     sessions would be closed by the switch without a handoff. The error names the workspace.
+     a local workspace or returns Orca's 50-row cap, or a Claude session that is mid-turn (`working`
+     or `blocked`) has no session id yet. Such sessions would be closed by the switch without a
+     handoff. The error names the workspace. A stopped Claude session without a session id does not
+     hold the switch back: it has nothing running, so closing it loses nothing, and it is not handed
+     over.
 1. **Snapshot.** The plugin lists every local workspace (`workspace.list`) and its agents
    (`agents.list`), and keeps the Claude sessions that have a session id. Each one is a running
    terminal pane, a sleeping terminal pane or an Orca chat tab (see "How sessions are classified").

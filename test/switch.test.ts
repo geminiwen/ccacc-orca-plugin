@@ -431,6 +431,24 @@ test('refuses when a session list may be incomplete, naming the workspace', asyn
   }
 })
 
+test('a stopped Claude session without a session id does not hold the switch back', async () => {
+  const agents = {
+    ...AGENTS,
+    'identity:fake-two': {
+      agents: [
+        ...(AGENTS['identity:fake-two'] as { agents: object[] }).agents,
+        { terminalId: null, title: null, agent: 'claude', state: 'done', stateStartedAt: 1, sessionId: null },
+        { terminalId: null, title: null, agent: 'claude', state: 'waiting', stateStartedAt: 1, sessionId: null }
+      ]
+    }
+  }
+  const { events, deps } = harness({ agents })
+  const result = await performSwitch(deps, 'home')
+  assert.equal(result.ok, true)
+  assert.equal(result.opened, 3)
+  assert.ok(events.includes('ccacc use home --close-claude [handoffs: 3]'))
+})
+
 test('a launch whose prompt was not delivered is a failure and keeps the old pane', async () => {
   const h = harness({ promptLost: RUNNING })
   const result = await performSwitch(h.deps, 'home')
