@@ -4,7 +4,9 @@
 import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { buildHandoff, identifiersInTranscript, parseTranscript, type OldIdentity } from './handoff.ts'
+import { buildHandoff, handoffPrompt, identifiersInTranscript, parseTranscript, type OldIdentity } from './handoff.ts'
+
+export { handoffPrompt }
 import { chatGroup, NOTHING_TO_DO, type Account, type ChatNote, type OpenedSession, type SessionNote, type SwitchResult } from './protocol.ts'
 
 export { NOTHING_TO_DO }
@@ -500,10 +502,6 @@ export async function oldIdentity(claudeJsonPath: string, backupPath: string | n
 
 export function handoffPath(handoffDir: string, sessionId: string): string {
   return join(handoffDir, `${sessionId}.md`)
-}
-
-export function handoffPrompt(path: string): string {
-  return `Read ${path} — it is the previous context of the work in this worktree — then continue from where it left off.`
 }
 
 async function writePrivate(dir: string, path: string, text: string): Promise<void> {

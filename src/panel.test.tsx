@@ -54,7 +54,7 @@ const DONE: SwitchResult = {
       what: '没发出去：已经清空了，但交接的话没发进去（原因：refused）。现在它不记得之前在做什么。',
       todo: '请打开这个聊天，把下面这段话发给它。',
       handoffPath: '/tmp/ccacc-handoff/chat-b85511d9.md',
-      prompt: '这是账号切换后的上下文交接，这一轮只做一件事：读取 /tmp/ccacc-handoff/chat-b85511d9.md'
+      prompt: '这个聊天之前的工作记录在 /tmp/ccacc-handoff/chat-b85511d9.md，请读一下，读完只回复「已接上」。'
     },
     {
       label: 'main 里的聊天「查日志」',
@@ -197,7 +197,7 @@ test('busy while switching, then shows the result', async () => {
   const [notSent, sentFold, openedFold] = folds
   const inside = (fold: typeof notSent) => JSON.stringify(fold)
   assert.match(inside(notSent!), /你要做的：请打开这个聊天，把下面这段话发给它。/)
-  assert.match(inside(notSent!), /这是账号切换后的上下文交接/)
+  assert.match(inside(notSent!), /这个聊天之前的工作记录在/)
   assert.match(inside(sentFold!), /· 开发温 的聊天「Home」/)
   assert.match(inside(sentFold!), /· main 里的聊天「查日志」/)
   assert.match(inside(openedFold!), /· Fix login（wt-one，10000000）/)

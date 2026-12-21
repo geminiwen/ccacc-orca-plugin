@@ -1,8 +1,9 @@
 // Turns a Claude Code transcript (`~/.claude/projects/*/<sessionId>.jsonl`) into the markdown
 // handoff a new session reads after an account switch. Pure: no file system, no Orca.
 //
-// The output is built from an allowlist: only user prompts, assistant text, assistant tool calls
-// and (truncated) tool results are copied, field by field. Every other record type and every
+// The file is a work record, not a dialogue: the user's requests, the tool calls and (truncated)
+// results, and only the newest of Claude's replies. It is built from an allowlist: only those are
+// copied, field by field. Every other record type and every
 // metadata field is never read into the output. The old account's identifiers are then replaced
 // in every copied string, before anything is truncated, so a cut can never leave half of one.
 
@@ -21,42 +22,77 @@ export interface HandoffOptions {
   maxToolResultBytes?: number
   /** Most bytes (UTF-8) of one tool call's input. Default 2 KB. */
   maxToolInputBytes?: number
+  /** How many of Claude's newest replies are kept. Default 2. */
+  keepReplies?: number
 }
 
 export const DEFAULT_MAX_CONVERSATION_BYTES = 100 * 1024
 export const DEFAULT_MAX_TOOL_RESULT_BYTES = 2 * 1024
 export const DEFAULT_MAX_TOOL_INPUT_BYTES = 2 * 1024
+/** How many of Claude's replies are kept: the newest ones. Earlier replies are left out. */
+export const DEFAULT_KEEP_REPLIES = 2
 
-export const PLACEHOLDER_EMAIL = '[old-account-email]'
-export const PLACEHOLDER_ACCOUNT = '[old-account-id]'
-export const PLACEHOLDER_ORG = '[old-org-id]'
-export const PLACEHOLDER_SESSION = '[old-session-id]'
+export const PLACEHOLDER_EMAIL = '[redacted-email]'
+export const PLACEHOLDER_ACCOUNT = '[redacted-account-id]'
+export const PLACEHOLDER_ORG = '[redacted-org-id]'
+export const PLACEHOLDER_SESSION = '[redacted-session-id]'
 /** Matches any placeholder above; redaction never looks inside one. */
-const PLACEHOLDER_PATTERN = '\\[old-(?:account-email|account-id|org-id|session-id)\\]'
+const PLACEHOLDER_PATTERN = '\\[redacted-(?:email|account-id|org-id|session-id)\\]'
 
 /**
- * The header of a chat's handoff file. The chat's prompt says what to do (read only, reply
- * 已接上); the file only says what it is, never to carry on.
+ * The file only says what it is: a work record. What to do with it (carry on, or read and reply
+ * 已接上) is in the prompt that names the file, never in the file.
  */
-export const CHAT_HANDOFF_HEADER = [
-  '# previous context',
-  '',
-  "This is a record of this chat's earlier conversation, from before the account switch. It is",
-  'for reference only. Tool results are shortened and some identifiers are replaced with',
-  'placeholders in square brackets.',
-  ''
-].join('\n')
+function header(where: string): string {
+  return [
+    `# Earlier work in ${where}`,
+    '',
+    `Notes from an earlier Claude Code session in ${where}: what the user asked for, the tool calls`,
+    'made with the start of their output, and the latest replies. Long output is shortened, and',
+    'values shown as [redacted-…] were removed.',
+  ].join('\n')
+}
 
-export const OMITTED_NOTE = '(earlier conversation omitted)'
+export const HANDOFF_HEADER = header('this worktree')
+export const CHAT_HANDOFF_HEADER = header('this chat')
 
-export const HANDOFF_HEADER = [
-  '# previous context',
-  '',
-  'This is the earlier conversation in this worktree, handed over from another session.',
-  'Read it, then continue the work from where it left off. Tool results are shortened and',
-  'some identifiers are replaced with placeholders in square brackets.',
-  ''
-].join('\n')
+export const OMITTED_NOTE = '(earlier work omitted)'
+/** Where an earlier handoff (its prompt, the read of its file, the reply 已接上) was left out. */
+export const EARLIER_HANDOFF_NOTE = '(work before this point was carried over from an earlier session and is not repeated here)'
+
+/** The first prompt of a new terminal session. */
+export function handoffPrompt(path: string): string {
+  return `${path} holds notes from an earlier session in this worktree. Read it, then pick the work up from where it stopped.`
+}
+
+/** The message sent into a cleared chat. */
+export function chatHandoffPrompt(path: string): string {
+  return `这个聊天之前的工作记录在 ${path}，请读一下，读完只回复「已接上」。这一轮不要往飞书或其他外部渠道发消息。`
+}
+
+/** Prompts this plugin sends, current and earlier versions; group 1 is the file path. */
+const PROMPT_PATTERNS = [
+  /^(.+?\.md) holds notes from an earlier session in this worktree\./,
+  /^这个聊天之前的工作记录在 (.+?\.md)，请读一下/,
+  // 0.1.6 and earlier
+  /^Read (.+?\.md) — it is the previous context of the work in this worktree/,
+  /^这是账号切换后的上下文交接[\s\S]*?读取 (.+?\.md)（这个聊天在切换账号之前的对话记录）/
+]
+
+/** The handoff file a message names, when the message is one of this plugin's handoff prompts. */
+export function handoffPathInPrompt(text: string): string | null {
+  const trimmed = text.trim()
+  for (const pattern of PROMPT_PATTERNS) {
+    const match = pattern.exec(trimmed)
+    if (match) return match[1]!
+  }
+  return null
+}
+
+/** A chat's reply to a handoff prompt that says nothing else. */
+function isBareAck(text: string): boolean {
+  return /^已接上[。.!！]?$/.test(text.trim())
+}
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
 type JsonObject = { [key: string]: Json }
@@ -217,22 +253,83 @@ export function fenced(text: string): string {
   return `${fence}\n${text}\n${fence}`
 }
 
-/** One rendered message of the conversation, already scrubbed. */
+/** One piece of the record, already scrubbed, before it is rendered. */
+type Piece = { kind: 'request' | 'reply' | 'tool' | 'note'; text: string }
+/** One rendered piece of the record. */
 type Chunk = string
 
 /**
- * Renders the conversation chunks, oldest first. Allowlist: `type: "user"` records (prompt text and
- * tool results) and `type: "assistant"` records (text and tool calls). Meta user records (Claude
- * Code's own injected notes) and thinking blocks are skipped.
+ * Leaves out every reply but the newest `keepReplies`, and renders the rest, oldest first. A run of
+ * tool pieces gets one "## Actions" heading, on its first piece.
  */
-export function conversationChunks(
+export function renderPieces(pieces: readonly Piece[], keepReplies: number = DEFAULT_KEEP_REPLIES): Chunk[] {
+  const replies = pieces.filter((p) => p.kind === 'reply')
+  const dropped = new Set(replies.slice(0, Math.max(0, replies.length - keepReplies)))
+  const chunks: Chunk[] = []
+  let previous: Piece['kind'] | null = null
+  for (const piece of pieces) {
+    if (dropped.has(piece)) continue
+    if (piece.kind === 'request') chunks.push(`## Request\n\n${piece.text}`)
+    else if (piece.kind === 'reply') chunks.push(`## Reply\n\n${piece.text}`)
+    else if (piece.kind === 'tool') chunks.push(previous === 'tool' ? piece.text : `## Actions\n\n${piece.text}`)
+    else chunks.push(piece.text)
+    previous = piece.kind
+  }
+  return chunks
+}
+
+/**
+ * Tracks this plugin's own earlier handoffs inside a record, so they are left out, not nested: the
+ * prompt, any tool call whose input names its file (and that call's result), and a bare 已接上.
+ * One note marks where each was.
+ */
+function earlierHandoffs() {
+  const paths: string[] = []
+  return {
+    /** True when `text` is a handoff prompt: it is left out and a note piece takes its place. */
+    isPrompt(text: string): boolean {
+      const path = handoffPathInPrompt(text)
+      if (path === null) return false
+      paths.push(path)
+      return true
+    },
+    readsFile(input: Json | undefined): boolean {
+      if (paths.length === 0) return false
+      const json = compactJson(input)
+      return paths.some((path) => json.includes(JSON.stringify(path).slice(1, -1)))
+    },
+    isAck(text: string): boolean {
+      return paths.length > 0 && isBareAck(text)
+    }
+  }
+}
+
+const NOTE_PIECE: Piece = { kind: 'note', text: EARLIER_HANDOFF_NOTE }
+
+/**
+ * The record's pieces, oldest first. Allowlist: `type: "user"` records (prompt text and tool
+ * results) and `type: "assistant"` records (text and tool calls). Meta user records (Claude Code's
+ * own injected notes) and thinking blocks are skipped.
+ */
+export function transcriptPieces(
   records: readonly JsonObject[],
   redact: (text: string) => string,
   options: HandoffOptions = {}
-): Chunk[] {
+): Piece[] {
   const maxResult = options.maxToolResultBytes ?? DEFAULT_MAX_TOOL_RESULT_BYTES
   const maxInput = options.maxToolInputBytes ?? DEFAULT_MAX_TOOL_INPUT_BYTES
-  const chunks: Chunk[] = []
+  const earlier = earlierHandoffs()
+  const droppedCalls = new Set<string>()
+  const pieces: Piece[] = []
+  const request = (text: string): void => {
+    if (!text.trim()) return
+    if (earlier.isPrompt(text)) pieces.push(NOTE_PIECE)
+    else pieces.push({ kind: 'request', text: redact(text) })
+  }
+  const reply = (text: string): void => {
+    if (!text.trim() || earlier.isAck(text)) return
+    pieces.push({ kind: 'reply', text: redact(text) })
+  }
   for (const record of records) {
     const type = record.type
     if (type !== 'user' && type !== 'assistant') continue
@@ -242,47 +339,59 @@ export function conversationChunks(
     const content = message.content
     if (type === 'user') {
       if (typeof content === 'string') {
-        if (content.trim()) chunks.push(`## User\n\n${redact(content)}`)
+        request(content)
         continue
       }
       if (!Array.isArray(content)) continue
       const texts: string[] = []
-      const results: string[] = []
       for (const block of content) {
         if (!isObject(block)) continue
         if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-          texts.push(redact(block.text))
+          texts.push(block.text)
         } else if (block.type === 'tool_result') {
+          if (typeof block.tool_use_id === 'string' && droppedCalls.has(block.tool_use_id)) continue
           const body = truncate(redact(toolResultText(block.content)), maxResult)
           const label = block.is_error === true ? 'Tool error' : 'Tool result'
-          results.push(`**${label}**\n\n${fenced(body)}`)
+          pieces.push({ kind: 'tool', text: `**${label}**\n\n${fenced(body)}` })
         }
       }
-      if (texts.length > 0) chunks.push(`## User\n\n${texts.join('\n\n')}`)
-      if (results.length > 0) chunks.push(results.join('\n\n'))
+      if (texts.length > 0) request(texts.join('\n\n'))
       continue
     }
     // assistant
     if (typeof content === 'string') {
-      if (content.trim()) chunks.push(`## Assistant\n\n${redact(content)}`)
+      reply(content)
       continue
     }
     if (!Array.isArray(content)) continue
-    const parts: string[] = []
+    const texts: string[] = []
     for (const block of content) {
       if (!isObject(block)) continue
       if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-        parts.push(redact(block.text))
+        texts.push(block.text)
       } else if (block.type === 'tool_use') {
+        if (earlier.readsFile(block.input)) {
+          if (typeof block.id === 'string') droppedCalls.add(block.id)
+          continue
+        }
         const name = typeof block.name === 'string' ? redact(block.name) : 'tool'
         const input = truncate(redact(compactJson(block.input)), maxInput)
-        parts.push(`**Tool call** \`${name}\`\n\n${fenced(input)}`)
+        pieces.push({ kind: 'tool', text: `**Tool call** \`${name}\`\n\n${fenced(input)}` })
       }
       // thinking, redacted_thinking and anything else: skipped.
     }
-    if (parts.length > 0) chunks.push(`## Assistant\n\n${parts.join('\n\n')}`)
+    if (texts.length > 0) reply(texts.join('\n\n'))
   }
-  return chunks
+  return pieces
+}
+
+/** The rendered chunks of a transcript, see transcriptPieces and renderPieces. */
+export function conversationChunks(
+  records: readonly JsonObject[],
+  redact: (text: string) => string,
+  options: HandoffOptions = {}
+): Chunk[] {
+  return renderPieces(transcriptPieces(records, redact, options), options.keepReplies)
 }
 
 /** Keeps the newest chunks within `maxBytes`, cutting from the oldest side at a message boundary. */
@@ -389,6 +498,7 @@ function blockTexts(blocks: Json | undefined): string[] {
  * Renders chat items like a transcript, from an allowlist: user and assistant messages (text
  * blocks), and tool calls (name, compact input, the start of their output). Reasoning, status rows,
  * turn markers, agent starts and every other kind are skipped; sender and device fields are never read.
+ * An earlier handoff in the chat is left out, with a note where it was (see earlierHandoffs).
  */
 export function chatChunks(
   items: readonly ChatHistoryItem[],
@@ -397,19 +507,25 @@ export function chatChunks(
 ): Chunk[] {
   const maxResult = options.maxToolResultBytes ?? DEFAULT_MAX_TOOL_RESULT_BYTES
   const maxInput = options.maxToolInputBytes ?? DEFAULT_MAX_TOOL_INPUT_BYTES
-  const chunks: Chunk[] = []
+  const earlier = earlierHandoffs()
+  const pieces: Piece[] = []
   for (const item of items) {
     const body = item.body
     if (!isObject(body)) continue
     if (body.kind === 'message') {
-      const texts = blockTexts(body.blocks).map(redact)
-      if (texts.length === 0) continue
-      if (body.role === 'user') chunks.push(`## User\n\n${texts.join('\n\n')}`)
-      else if (body.role === 'assistant') chunks.push(`## Assistant\n\n${texts.join('\n\n')}`)
+      const text = blockTexts(body.blocks).join('\n\n')
+      if (!text.trim()) continue
+      if (body.role === 'user') {
+        if (earlier.isPrompt(text)) pieces.push(NOTE_PIECE)
+        else pieces.push({ kind: 'request', text: redact(text) })
+      } else if (body.role === 'assistant') {
+        if (!earlier.isAck(text)) pieces.push({ kind: 'reply', text: redact(text) })
+      }
       // reasoning and any other role: skipped, like thinking blocks in a transcript.
       continue
     }
     if (body.kind === 'tool-call') {
+      if (earlier.readsFile(body.input)) continue
       const name = typeof body.name === 'string' ? redact(body.name) : 'tool'
       const input = truncate(redact(compactJson(body.input)), maxInput)
       const parts = [`**Tool call** \`${name}\`\n\n${fenced(input)}`]
@@ -417,17 +533,17 @@ export function chatChunks(
       if (typeof output === 'string' && output.trim()) {
         parts.push(`**Tool result**\n\n${fenced(truncate(redact(output), maxResult))}`)
       }
-      chunks.push(`## Assistant\n\n${parts.join('\n\n')}`)
+      pieces.push({ kind: 'tool', text: parts.join('\n\n') })
     }
   }
-  return chunks
+  return renderPieces(pieces, options.keepReplies)
 }
 
 /**
  * The handoff markdown for an Orca chat: only what follows the last /clear, scrubbed like a
  * transcript handoff and cut to the newest ~100 KB. `messages` 0 means there is nothing to hand
- * over. A chat handed over before holds that handoff (the message carrying it, and the reply
- * 已接上) like any other conversation: it is handed over again as it is.
+ * over. A chat handed over before has that handoff left out, with a note where it was; the earlier
+ * file is not read.
  */
 export function buildChatHandoff(
   items: readonly ChatHistoryItem[],

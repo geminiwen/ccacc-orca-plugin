@@ -146,10 +146,10 @@ test('only conversation content is copied: metadata and other records are droppe
   for (const marker of [...META_MARKERS, ...DROPPED_MARKERS]) {
     assert.ok(!markdown.includes(marker), `${marker} leaked`)
   }
-  assert.ok(markdown.startsWith('# previous context\n'))
-  assert.match(markdown, /earlier conversation in this worktree, handed over from another session/)
-  assert.match(markdown, /## User\n\nPlease mail \[old-account-email\] about session \[old-session-id\]/)
-  assert.match(markdown, /Your account is \[old-account-id\] in org \[old-org-id\]\./)
+  assert.ok(markdown.startsWith('# Earlier work in this worktree\n'))
+  assert.match(markdown, /Notes from an earlier Claude Code session in this worktree/)
+  assert.match(markdown, /## Request\n\nPlease mail \[redacted-email\] about session \[redacted-session-id\]/)
+  assert.match(markdown, /## Reply\n\nYour account is \[redacted-account-id\] in org \[redacted-org-id\]\./)
   assert.match(markdown, /\*\*Tool call\*\* `Bash`/)
   assert.ok(!markdown.includes('/fake/worktree'), 'cwd metadata leaked')
 })
@@ -181,7 +181,7 @@ test('keeps only the newest ~100 KB, cut at a message boundary', () => {
   assert.ok(!markdown.includes('message-000'))
   assert.ok(byteLength(markdown) <= 100 * 1024 + 1024, `output is ${byteLength(markdown)} bytes`)
   // Every kept message is whole.
-  const kept = markdown.split('## User\n\n').slice(1)
+  const kept = markdown.split('## Request\n\n').slice(1)
   for (const message of kept) assert.match(message.trim(), /^message-\d{3} z{1000}$/)
 })
 
@@ -189,7 +189,8 @@ test('a short conversation is kept whole without the omitted note', () => {
   const { markdown, omitted, messages } = buildHandoff(fixture(), identity)
   assert.equal(omitted, false)
   assert.ok(!markdown.includes(OMITTED_NOTE))
-  assert.equal(messages, 4)
+  // request, reply, tool call, tool result, reply
+  assert.equal(messages, 5)
 })
 
 test('a newest message larger than the cap keeps its end', () => {
@@ -212,8 +213,8 @@ test('other spellings of the ids are scrubbed; names are not', () => {
   assert.equal(
     out,
     [
-      'mailto:[old-account-email] or [old-account-email]',
-      'ids [old-account-id] [old-org-id] [old-session-id]',
+      'mailto:[redacted-email] or [redacted-email]',
+      'ids [redacted-account-id] [redacted-org-id] [redacted-session-id]',
       'Math.max(a, b); Will Example; git worktree list'
     ].join('\n')
   )
@@ -235,14 +236,14 @@ test('only session-owner records are identity sources', () => {
     )
   ]
   const { markdown } = buildHandoff(lines.join('\n'), { sessionId: SESSION, emails: [], accountIds: [], orgIds: [] })
-  assert.ok(markdown.includes(`git worktree list by teammate@example.test ${OTHER_UUID} owner [old-account-id] [old-org-id] [old-account-email]`))
+  assert.ok(markdown.includes(`git worktree list by teammate@example.test ${OTHER_UUID} owner [redacted-account-id] [redacted-org-id] [redacted-email]`))
 })
 
 test('redaction never rewrites placeholders, so a second pass changes nothing', () => {
   // Ids that also occur inside the placeholder words.
-  const redact = makeRedactor({ sessionId: 'account', emails: ['email'], accountIds: ['old-org'], orgIds: [] })
-  const once = redact('[old-account-email] [old-org-id] account email old-org')
-  assert.equal(once, '[old-account-email] [old-org-id] [old-session-id] [old-account-email] [old-account-id]')
+  const redact = makeRedactor({ sessionId: 'account', emails: ['email'], accountIds: ['redacted-org'], orgIds: [] })
+  const once = redact('[redacted-email] [redacted-org-id] account email redacted-org')
+  assert.equal(once, '[redacted-email] [redacted-org-id] [redacted-session-id] [redacted-email] [redacted-account-id]')
   assert.equal(redact(once), once)
   const { markdown } = buildHandoff(fixture(), identity)
   const full = makeRedactor(identity)
@@ -277,7 +278,7 @@ test('an email is also scrubbed in its form-urlencoded spelling', () => {
   const redact = makeRedactor({ sessionId: SESSION, emails: [email], accountIds: [], orgIds: [] })
   const form = new URLSearchParams({ q: email }).toString().slice(2)
   assert.equal(form, 'o%27brien%2Btag%40example.test')
-  assert.equal(redact(`?q=${form}&x=${encodeURIComponent(email)} ${form.toLowerCase()}`), '?q=[old-account-email]&x=[old-account-email] [old-account-email]')
+  assert.equal(redact(`?q=${form}&x=${encodeURIComponent(email)} ${form.toLowerCase()}`), '?q=[redacted-email]&x=[redacted-email] [redacted-email]')
 })
 
 test('chat history: only what follows the last context-cleared divider, reasoning and status rows skipped', async () => {
@@ -292,8 +293,59 @@ test('chat history: only what follows the last context-cleared divider, reasonin
     { sessionId: 's', emails: [], accountIds: [], orgIds: [] }
   )
   assert.equal(messages, 2)
-  assert.match(markdown, /## User\n\nc/)
-  assert.match(markdown, /## Assistant\n\nd/)
+  assert.match(markdown, /## Request\n\nc/)
+  assert.match(markdown, /## Reply\n\nd/)
   assert.ok(!markdown.includes('secret thoughts') && !markdown.includes('note') && !markdown.includes('\n\na\n'))
   assert.equal(buildChatHandoff([cleared(1)], { sessionId: 's', emails: [], accountIds: [], orgIds: [] }).messages, 0)
+})
+
+test('only the newest two replies are kept; requests and tool calls all stay, under plain headings', async () => {
+  const { buildChatHandoff } = await import('./handoff.ts')
+  const say = (sequence: number, role: string, text: string) => ({ sequence, body: { kind: 'message', role, blocks: [{ type: 'text', text }] } })
+  const tool = (sequence: number, command: string) => ({ sequence, body: { kind: 'tool-call', name: 'Bash', input: { command }, output: { head: `out ${command}` } } })
+  const items = [say(1, 'user', 'ask one'), say(2, 'assistant', 'reply one'), tool(3, 'ls'), tool(4, 'pwd'), say(5, 'user', 'ask two'), say(6, 'assistant', 'reply two'), say(7, 'assistant', 'reply three')]
+  const { markdown } = buildChatHandoff(items, { sessionId: 's', emails: [], accountIds: [], orgIds: [] })
+  assert.ok(!markdown.includes('reply one'))
+  for (const kept of ['ask one', 'ask two', 'reply two', 'reply three', 'out ls', 'out pwd']) assert.ok(markdown.includes(kept), kept)
+  // One Actions heading for the run of two tool calls.
+  assert.equal(markdown.split('## Actions').length - 1, 1)
+  assert.doesNotMatch(markdown, /## (User|Assistant)|account switch|old-account|previous context/)
+})
+
+test('an earlier handoff in the record is left out, with one note where it was', async () => {
+  const { buildChatHandoff, chatHandoffPrompt, handoffPrompt, handoffPathInPrompt, EARLIER_HANDOFF_NOTE } = await import('./handoff.ts')
+  const legacyChat = '这是账号切换后的上下文交接，这一轮只做一件事：\n读取 /tmp/h dir/chat-a.md（这个聊天在切换账号之前的对话记录），读完只回复一句「已接上」。\n这一轮不要往飞书或其他外部渠道发任何消息。'
+  const legacyTerminal = 'Read /tmp/h/x.md — it is the previous context of the work in this worktree — then continue from where it left off.'
+  assert.equal(handoffPathInPrompt(legacyChat), '/tmp/h dir/chat-a.md')
+  assert.equal(handoffPathInPrompt(legacyTerminal), '/tmp/h/x.md')
+  assert.equal(handoffPathInPrompt(chatHandoffPrompt('/tmp/h/c.md')), '/tmp/h/c.md')
+  assert.equal(handoffPathInPrompt(handoffPrompt('/tmp/h/t.md')), '/tmp/h/t.md')
+  assert.equal(handoffPathInPrompt('please read /tmp/h/x.md'), null)
+
+  const say = (sequence: number, role: string, text: string) => ({ sequence, body: { kind: 'message', role, blocks: [{ type: 'text', text }] } })
+  const items = [
+    say(1, 'user', chatHandoffPrompt('/tmp/h/c.md')),
+    { sequence: 2, body: { kind: 'tool-call', name: 'Read', input: { file_path: '/tmp/h/c.md' }, output: { head: 'EARLIER FILE' } } },
+    say(3, 'assistant', '已接上'),
+    say(4, 'user', 'new work')
+  ]
+  const { markdown, messages } = buildChatHandoff(items, { sessionId: 's', emails: [], accountIds: [], orgIds: [] })
+  assert.equal(messages, 2)
+  assert.ok(markdown.includes(EARLIER_HANDOFF_NOTE))
+  for (const gone of ['EARLIER FILE', '/tmp/h/c.md', '已接上']) assert.ok(!markdown.includes(gone), gone)
+  assert.match(markdown, /## Request\n\nnew work/)
+  // Only the earlier handoff: still something to hand over, so the chat is cleared and keeps working.
+  assert.equal(buildChatHandoff(items.slice(0, 3), { sessionId: 's', emails: [], accountIds: [], orgIds: [] }).messages, 1)
+
+  const lines = [
+    { type: 'user', message: { role: 'user', content: legacyTerminal } },
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: '/tmp/h/x.md' } }] } },
+    { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'r1', content: 'EARLIER FILE' }] } },
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'carrying on' }, { type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'ls' } }] } }
+  ].map((r) => JSON.stringify(r)).join('\n')
+  const terminal = buildHandoff(lines, { sessionId: 's', emails: [], accountIds: [], orgIds: [] }).markdown
+  assert.ok(terminal.includes(EARLIER_HANDOFF_NOTE))
+  assert.ok(!terminal.includes('EARLIER FILE') && !terminal.includes('/tmp/h/x.md'))
+  assert.match(terminal, /carrying on/)
+  assert.match(terminal, /\*\*Tool call\*\* `Bash`/)
 })

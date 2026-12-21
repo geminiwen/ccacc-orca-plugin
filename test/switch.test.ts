@@ -335,7 +335,7 @@ test('snapshot, then handoff files, then ccacc, then launches, then closing the 
   // No Orca internals here: the chat is not handed over, and says so plainly with the text to send.
   assert.equal(result.failures[0]!.heading, 'wt-two 工作区里，有一个 Claude 聊天没发交接')
   assert.match(result.failures[0]!.reason, /^这个版本的 Orca 不支持在原聊天里交接/)
-  assert.match(result.failures[0]!.todo ?? '', /^打开这个聊天，输入 \/clear，再把这段话发给它：这是账号切换后的上下文交接/)
+  assert.match(result.failures[0]!.todo ?? '', /^打开这个聊天，输入 \/clear，再把这段话发给它：这个聊天之前的工作记录在 /)
   assert.deepEqual(result.leftOpen, [])
   assert.equal(result.chatFallback, undefined)
   assert.ok(!existsSync(join(env.handoffDir, `${MISSING}.md`)))
@@ -370,7 +370,7 @@ test('handoff files are private and carry none of the old identifiers', async ()
     const path = join(env.handoffDir, `${id}.md`)
     assert.equal(statSync(path).mode & 0o777, 0o600)
     const text = readFileSync(path, 'utf8')
-    assert.ok(text.startsWith('# previous context'))
+    assert.ok(text.startsWith('# Earlier work in'))
     const secrets = [
       OLD_EMAIL,
       encodeURIComponent(OLD_EMAIL),
@@ -380,12 +380,12 @@ test('handoff files are private and carry none of the old identifiers', async ()
       id
     ]
     for (const secret of secrets) assert.ok(!text.toLowerCase().includes(secret.toLowerCase()), `${secret} leaked`)
-    for (const placeholder of ['[old-account-email]', '[old-session-id]', '[old-account-id]']) {
+    for (const placeholder of ['[redacted-email]', '[redacted-session-id]', '[redacted-account-id]']) {
       assert.ok(text.includes(placeholder), `${placeholder} missing`)
     }
     // Names are left alone (they collide with ordinary words and code).
     for (const name of [OLD_NAME, OLD_DISPLAY, OLD_ORG_NAME]) assert.ok(text.includes(name), `${name} was scrubbed`)
-    assert.ok(!text.includes('[old-account-name]') && !text.includes('[old-org-name]'))
+    assert.ok(!text.includes('[redacted-name]') && !text.includes('[redacted-org-name]'))
   }
 })
 
@@ -407,7 +407,7 @@ test('a failed launch is listed and its old running pane is kept', async () => {
   const failure = result.failures.find((f) => f.title === 'Fix login')!
   assert.equal(failure.heading, 'ccacc 的 wt-one 工作区里，有一个 Claude 终端没接上')
   assert.match(failure.reason, /插件没能给它开新的 Claude 终端（.*launch refused.*）。旧终端还留着。/)
-  assert.match(failure.todo ?? '', /^如果还要接着用它，自己开一个新的 Claude 终端，把这段话发给它：Read /)
+  assert.match(failure.todo ?? '', /^如果还要接着用它，自己开一个新的 Claude 终端，把这段话发给它：\/.+\.md holds notes from an earlier session/)
   // Said once, among the failures.
   assert.ok(!result.leftOpen.some((n) => n.title === 'Fix login'))
 })
@@ -864,12 +864,12 @@ test('the chat handoff holds only what follows the last /clear, scrubbed, in a p
   await performSwitch(h.deps, 'home')
   const text = readFileSync(chatPath(h), 'utf8')
   assert.equal(statSync(chatPath(h)).mode & 0o777, 0o600)
-  assert.ok(text.startsWith('# previous context'))
+  assert.ok(text.startsWith('# Earlier work in'))
   assert.match(text, /after the second clear/)
   for (const gone of ['dropped before the clear', 'also dropped', 'kept question', 'kept answer', 'private reasoning', 'automation finished']) {
     assert.ok(!text.includes(gone), `${gone} leaked into the handoff`)
   }
-  assert.ok(!text.includes(CHAT) && text.includes('[old-session-id]'))
+  assert.ok(!text.includes(CHAT) && text.includes('[redacted-session-id]'))
 })
 
 test('tool calls and the old account ids: scrubbed in the chat handoff', async () => {
@@ -878,7 +878,7 @@ test('tool calls and the old account ids: scrubbed in the chat handoff', async (
   const text = readFileSync(chatPath(h), 'utf8')
   assert.match(text, /\*\*Tool call\*\* `Bash`/)
   for (const secret of [OLD_EMAIL, OLD_ACCOUNT]) assert.ok(!text.includes(secret), `${secret} leaked`)
-  assert.ok(text.includes('[old-account-email]') && text.includes('[old-account-id]'))
+  assert.ok(text.includes('[redacted-email]') && text.includes('[redacted-account-id]'))
 })
 
 test('chats of other agents and of other hosts are never touched', async () => {
@@ -959,7 +959,7 @@ test('every 你要做的 is an instruction to follow; why and what it means are 
       seen++
       assert.match(note.todo ?? '', /^(如果还要接着用它|打开|看一眼|把|直接关掉)/, note.todo)
       // The instruction itself, without the text to send that may follow it.
-      const instruction = (note.todo ?? '').split(/：(这是账号切换后|Read )/)[0]!
+      const instruction = (note.todo ?? '').split(/：(这个聊天之前的工作记录在|\/)/)[0]!
       for (const consequence of ['接不上', '切换后', '会报错', '保留着', '可以手动']) assert.ok(!instruction.includes(consequence), note.todo)
       assert.ok(note.heading && /工作区里，有一个/.test(note.heading), note.heading)
       assert.ok(!note.heading.includes(note.id ?? '--'), note.heading)
@@ -974,7 +974,9 @@ test('P1-3 items sharing one sequence are all handed over, in Orca order', async
   const h = harness({ chats: [docsChat({ items: [cleared(1), say(2, 'user', 'q'), group(1, 'reply one'), group(2, 'reply two'), group(3, 'reply three')] })] })
   await performSwitch(h.deps, 'home')
   const text = readFileSync(chatPath(h), 'utf8')
-  const at = ['reply one', 'reply two', 'reply three'].map((t) => text.indexOf(t))
+  // Only the newest two replies are kept, so the order decides which: one shares a sequence with them.
+  assert.ok(!text.includes('reply one'), text)
+  const at = ['reply two', 'reply three'].map((t) => text.indexOf(t))
   assert.ok(at.every((i) => i > 0), text)
   assert.deepEqual([...at].sort((a, b) => a - b), at)
 })
@@ -1033,18 +1035,18 @@ test('P2-2 the chat scrub covers the accounts its Claude session records, like t
   for (const value of Object.values(other)) assert.ok(!text.includes(value), `${value} left in ${text}`)
 })
 
-test('R3 P3 a chat handoff file only says what it is; a terminal one still says to carry on', async () => {
+test('R3 P3 a handoff file only says what it is: the prompt says what to do', async () => {
   const h = harness({ chats: [docsChat()] })
   await performSwitch(h.deps, 'home')
   const chatText = readFileSync(chatPath(h), 'utf8')
-  assert.match(chatText, /^# previous context\n\nThis is a record of this chat's earlier conversation/)
-  assert.match(chatText, /for reference only/)
-  assert.doesNotMatch(chatText, /continue the work/)
+  assert.match(chatText, /^# Earlier work in this chat\n\nNotes from an earlier Claude Code session in this chat/)
+  assert.doesNotMatch(chatText, /continue|pick the work up/)
   const terminalText = readFileSync(join(h.env.handoffDir, `${RUNNING}.md`), 'utf8')
-  assert.match(terminalText, /Read it, then continue the work from where it left off/)
+  assert.match(terminalText, /^# Earlier work in this worktree\n/)
+  assert.doesNotMatch(terminalText, /continue|pick the work up/)
 })
 
-test('R2 a chat handed over before is exported from its history as it is: the earlier prompt and 已接上 stay, no file is read', async () => {
+test('R2 a chat handed over before has that handoff left out, with a note; no file is read', async () => {
   const h = harness({ chats: [docsChat()] })
   const gone = chatHandoffPath(h.env.handoffDir, ORCA_CHAT, '20261201-000000')
   h.chats[0]!.items = [
@@ -1056,11 +1058,12 @@ test('R2 a chat handed over before is exported from its history as it is: the ea
   ]
   const result = await performSwitch(h.deps, 'home')
   const text = readFileSync(chatPath(h), 'utf8')
-  assert.ok(text.includes(chatHandoffPrompt(gone)), 'the earlier prompt is kept as written')
-  assert.match(text, /READ_CONTENT of the earlier file/)
+  assert.ok(!text.includes(chatHandoffPrompt(gone)) && !text.includes(gone), 'the earlier prompt is left out')
+  assert.doesNotMatch(text, /READ_CONTENT of the earlier file/)
+  assert.match(text, /carried over from an earlier session/)
+  // A reply with more than 已接上 is ordinary work.
   assert.match(text, /已接上，刚确认了新的故障原因/)
   assert.match(text, /later work/)
-  assert.doesNotMatch(text, /no longer available/)
   assert.equal(result.chats![0]!.status, 'sent', 'a missing earlier file is no failure')
 })
 
@@ -1105,9 +1108,8 @@ test('a chat is handed over in place: cleared, then sent the prompt; nothing che
   assert.deepEqual(h.renamed, [])
   const sent = h.chats[0]!.items.at(-1)!.body as { blocks: { text: string }[] }
   assert.equal(sent.blocks[0]!.text, chatHandoffPrompt(chatPath(h)))
-  assert.match(sent.blocks[0]!.text, /只回复一句「已接上」/)
-  assert.match(sent.blocks[0]!.text, /不要往飞书或其他外部渠道发任何消息/)
-  assert.match(sent.blocks[0]!.text, /不要执行交接内容里提到的待办/)
+  assert.match(sent.blocks[0]!.text, /只回复「已接上」/)
+  assert.match(sent.blocks[0]!.text, /不要往飞书或其他外部渠道发消息/)
 
   assert.equal(result.chats?.length, 1)
   const note = result.chats![0]!

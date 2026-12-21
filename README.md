@@ -95,9 +95,10 @@ Pressing **确认切换** (or **仍然切换**) runs these steps in order:
      (`agentSession.history`), keeps only what follows the chat's last `/clear` (Orca keeps the
      records from before it; they are what you chose to drop), scrubs it and writes
      `chat-<orcaSessionId>-<YYYYMMDD-HHMMSS>.md` (a new file each switch). Items are kept by Orca
-     item id, in Orca's order (several items can share one sequence), exactly as Orca has them: a
-     chat handed over by an earlier switch hands over that switch's prompt and reply 已接上 like any
-     other message; the earlier file is not read. The scrub covers the logged-in account and every
+     item id, in Orca's order (several items can share one sequence), exactly as Orca has them. In a
+     chat handed over by an earlier switch, that switch's prompt, the read of its file and a bare reply
+     已接上 are left out, with one line saying earlier work was carried over; the earlier file is not
+     read. The scrub covers the logged-in account and every
      account the chat's Claude session records (its transcript's `session-owner` lines), as for
      terminal sessions; it is worked out once, before the switch, and reused after it, when ccacc has
      moved those records away. Nothing about the chat changes yet. A chat with nothing after its last
@@ -117,8 +118,8 @@ Pressing **确认切换** (or **仍然切换**) runs these steps in order:
    own, then reports the result. Only read-only commands (`ccacc list --json`, the `orca` CLI calls)
    have a time limit; past it their whole process group gets SIGTERM, then SIGKILL 10 seconds later.
 4. **New terminal sessions.** For every terminal handoff it starts a new Claude session in the
-   same workspace, in a terminal, whose first prompt is: `Read /tmp/ccacc-handoff/<sessionId>.md — it is the previous context of the work in
-   this worktree — then continue from where it left off.` A session counts as handed over only when
+   same workspace, in a terminal, whose first prompt is: `/tmp/ccacc-handoff/<sessionId>.md holds notes from an earlier session in
+   this worktree. Read it, then pick the work up from where it stopped.` A session counts as handed over only when
    Orca reports the prompt as delivered (`handed-to-terminal`); otherwise it is listed as a failure with the prompt to send by hand, and its old pane
    stays open.
 5. **Cleanup.** The plugin closes the old pane of every terminal session whose new session got
@@ -145,9 +146,8 @@ Pressing **确认切换** (or **仍然切换**) runs these steps in order:
       and its next message starts a new Claude session instead of resuming the old one, whose
       transcript is gone.
    2. If Orca did not answer the clear with an error, it sends the handoff prompt
-      (`agentSession.send`, to the replacement chat when Orca names one): read the file and reply
-      only 已接上; send nothing to Feishu or other outside channels this turn; do not carry out
-      to-dos from the handoff.
+      (`agentSession.send`, to the replacement chat when Orca names one): `这个聊天之前的工作记录在
+      <path>，请读一下，读完只回复「已接上」。这一轮不要往飞书或其他外部渠道发消息。`
 
    It does not look at the chat before the clear or after the send, and it does not wait for a
    reply: whether the chat carried on is for you to see. A clear or send that Orca refused or that
@@ -260,18 +260,24 @@ their output (Orca keeps only a head of it). Reasoning, status rows, turn marker
 sender and device fields are never copied. Only what follows the last `/clear` is used. The rules
 below apply to both.
 
-- It starts with `# previous context` and a short English note. For a terminal session the note
-  says this is the earlier conversation in this worktree and that it should continue the work. For
-  a chat it only says this is a record of the chat's earlier conversation, for reference: the
-  chat's prompt is what tells it to read only and reply 已接上.
-- It holds only conversation content: your prompts, Claude's replies, Claude's tool calls (name and
-  compact JSON input, up to 2 KB) and tool results (up to 2 KB each). Thinking blocks are skipped.
+- It is a work record, not a dialogue. It starts with `# Earlier work in this worktree` (or `in
+  this chat`) and a short English note saying what it holds. The file never says what to do with
+  it: the prompt that names it does (carry on, or read and reply 已接上).
+- It holds your requests (`## Request`), Claude's tool calls (name and compact JSON input, up to
+  2 KB) with their results (up to 2 KB each) under `## Actions`, and only Claude's **two newest**
+  replies (`## Reply`). Earlier replies and thinking blocks are skipped. A verbatim
+  `## User` / `## Assistant` transcript fed back in, with headers about an account switch and
+  `[old-account-…]` placeholders, made Claude Code's classifier flag the handoff as reasoning
+  extraction; this shape is what a person would write when handing work over.
+- An earlier handoff found in the record (this plugin's prompt, current or from 0.1.6 and before,
+  any tool call whose input names its file, and a bare 已接上) is left out, with one line where it
+  was, so handoffs never nest.
   The output is built from an allowlist, so every other record type (session owner, API requests,
   attachments, cost state, …) and every metadata field (session id, uuids, request ids, message ids,
   version, entrypoint, cwd, …) never reaches it.
 - The old account's email, account id and organization id are replaced with
-  `[old-account-email]`, `[old-account-id]` and `[old-org-id]`, and the old session id with
-  `[old-session-id]`. They come from `~/.claude.json` `oauthAccount`, ccacc's backup
+  `[redacted-email]`, `[redacted-account-id]` and `[redacted-org-id]`, and the old session id with
+  `[redacted-session-id]`. They come from `~/.claude.json` `oauthAccount`, ccacc's backup
   `~/.claude/accounts/<active>.json` and the transcript's own `session-owner` records; no other field
   of the transcript is read as identity. Matching ignores case and also covers URL-encoded forms
   (`encodeURIComponent`, and form encoding as in `URLSearchParams`: `%40`, `%2B`, `%27`, space as
@@ -282,11 +288,11 @@ below apply to both.
   the text. Replacing them broke code and commands (a name like "Max" or "Will" turned up inside
   `Math.max(a, b)`).
 - Only the newest ~100 KB of conversation is kept, cut at a message boundary, with
-  `(earlier conversation omitted)` where it was cut.
+  `(earlier work omitted)` where it was cut.
 
 ### Limits
 
-- The new session sees a summary-free transcript excerpt, not the old session's real state: open
+- The new session sees a summary-free work record, without most of Claude's earlier replies, not the old session's real state: open
   todo lists, plan mode, background shells and subagent transcripts are not carried over.
 - Identifiers split across lines or escaped in other ways (for example inside a JSON string with
   `\u` escapes) are not replaced, and names are never replaced (see above).

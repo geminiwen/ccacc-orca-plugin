@@ -230,7 +230,7 @@ export default defineCheck({
             what: '没发出去：清空它的时候出错了，所以交接的话也没发（原因：agent busy）。切换账号后，它原来的对话接不上了，这个聊天下一条消息进来会报错。',
             todo: '请打开这个聊天，输入 /clear，再把下面这段话发给它。',
             handoffPath: '/tmp/ccacc-handoff/chat-b2000000.md',
-            prompt: '这是账号切换后的上下文交接，这一轮只做一件事：\n读取 /tmp/ccacc-handoff/chat-b2000000.md（这个聊天在切换账号之前的对话记录），读完只回复一句「已接上」。'
+            prompt: '这个聊天之前的工作记录在 /tmp/ccacc-handoff/chat-b2000000.md，请读一下，读完只回复「已接上」。这一轮不要往飞书或其他外部渠道发消息。'
           },
           {
             label: '开发温 的聊天「Home」',
@@ -252,7 +252,7 @@ export default defineCheck({
             what: '没发出去：已经清空了，但交接的话没发进去（原因：agent_send_unverified_lineage）。现在它不记得之前在做什么。',
             todo: '请打开这个聊天，把下面这段话发给它。',
             handoffPath: '/tmp/ccacc-handoff/chat-b85511d9.md',
-            prompt: '这是账号切换后的上下文交接，这一轮只做一件事：\n读取 /tmp/ccacc-handoff/chat-b85511d9.md（这个聊天在切换账号之前的对话记录），读完只回复一句「已接上」。'
+            prompt: '这个聊天之前的工作记录在 /tmp/ccacc-handoff/chat-b85511d9.md，请读一下，读完只回复「已接上」。这一轮不要往飞书或其他外部渠道发消息。'
           }
         ],
         finishedAt: 1
