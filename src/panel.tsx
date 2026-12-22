@@ -336,7 +336,7 @@ function ResultView({ value }: { value: SwitchResult }) {
   if (value.inherited === false) {
     return (
       <Callout tone="success" title={`已切换到 ${value.account}`}>
-        <Text size="sm">会话记录没有移过去，还留在原来的账号里，切换回去就能接着用。原来的 Claude 进程都已关闭。</Text>
+        <Text size="sm">原来的 Claude 进程都已关闭。已经开始的对话（包括 Orca 里的聊天）还留在原来的账号里，要切换回去才能继续。</Text>
       </Callout>
     )
   }
@@ -384,6 +384,7 @@ export function resultSummary(value: SwitchResult): string {
 function HandoffNote({ supported }: { supported: boolean }) {
   return (
     <Text size="xs" muted>
+      {'不勾选的话，已经开始的对话（包括 Orca 里的聊天）要切换回原来的账号才能继续。'}
       {supported
         ? '勾选「允许交接」后，当前账号的全部会话记录都会移到新账号，不只是正在打开的这些。新账号所属组织的管理员可能可以看到这些内容。以后切换回来时，这些记录不会自动跟着回来。'
         : '现在安装的 ccacc 不支持交接会话。请先把 ccacc 更新到 1.3.6 或更新的版本，再按刷新。'}

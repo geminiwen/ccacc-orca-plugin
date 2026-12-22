@@ -16,8 +16,9 @@ A switch closes every running Claude process on this Mac, including ones outside
 
 ### 允许交接 (hand sessions over)
 
-Unchecked, the plugin runs `ccacc use <name> --close-claude`. The sessions stay with the old account
-and are there again when you switch back.
+Unchecked, the plugin runs `ccacc use <name> --close-claude`. Conversations already under way, Orca
+chats included, stay with the old account and can only be continued after switching back. The panel
+says so.
 
 Checked, it adds `--allow-handoff`, and ccacc moves the old account's sessions to the new one. The
 panel says this next to the checkbox, because ccacc does not ask again:
@@ -92,7 +93,8 @@ Pressing **确认切换** (or **仍然切换**) runs these steps in order:
    `claude` from, is left as it is.
 6. **Result.** The panel and a notification say how many terminals were reopened. A session that was
    not reopened is listed with the reason and what to do, with the `claude --resume <id>` command when
-   there is one: it had no conversation yet, ccacc did not move it, or Orca could not open it.
+   there is one: it had no conversation yet, ccacc did not move it, the folder it was started in is
+   gone, or Orca could not open it. Its old pane is kept.
 
 The worker keeps the switch state in its storage, so a panel opened later shows it. A switch whose
 worker stopped midway is shown as interrupted.
@@ -155,7 +157,7 @@ and `NO_COLOR=1`, and no stdin.
 ## Privacy
 
 The plugin sends nothing anywhere and copies no conversation. It reads transcripts under
-`~/.claude/projects` only to see whether a session has one, which folder it started in and whether it
+`~/.claude/projects` and in the old account's ccacc folder only to see whether a session has one, which folder it started in and whether it
 was last used in an Orca chat. With 允许交接, ccacc makes the old account's sessions part of the new
 account, and resuming one sends its conversation to Claude under that account.
 

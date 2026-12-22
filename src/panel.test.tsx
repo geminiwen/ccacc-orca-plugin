@@ -354,7 +354,7 @@ test('允许交接 starts unchecked, says what it does, and is passed on only wh
     })
   })
   assert.equal(panel.find(handoffBox)?.props.checked, false)
-  for (const said of [/全部会话记录都会移到新账号/, /组织的管理员可能可以看到/, /不会自动跟着回来/]) assert.ok(panel.find({ text: said }))
+  for (const said of [/全部会话记录都会移到新账号/, /组织的管理员可能可以看到/, /不会自动跟着回来/, /不勾选的话，已经开始的对话（包括 Orca 里的聊天）要切换回原来的账号才能继续/]) assert.ok(panel.find({ text: said }))
   // Agreeing is for the account shown: choosing another one unchecks it.
   await panel.toggle(handoffBox)
   await panel.select({ label: '账号' }, 'other')
@@ -377,7 +377,7 @@ test('with a ccacc that cannot hand over, 允许交接 is disabled and says to u
 test('a switch without handoff says where the sessions are', async () => {
   panel = await mount(panelModule, { host: host(LIST) })
   await panel.post('ccacc.switch.finished', { ...DONE, inherited: false, opened: 0, failures: [] })
-  assert.ok(panel.find({ text: /会话记录没有移过去，还留在原来的账号里/ }))
+  assert.ok(panel.find({ text: /已经开始的对话（包括 Orca 里的聊天）还留在原来的账号里，要切换回去才能继续/ }))
   assert.equal(panel.find({ text: /重新打开了/ }), null)
 })
 

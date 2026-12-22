@@ -231,27 +231,59 @@ export async function startFolder(transcript: string): Promise<string | null> {
   return null
 }
 
-const TAIL_BYTES = 256 * 1024
+const READ_BYTES = 256 * 1024
+
+/** The top-level `entrypoint` of a transcript line; null when it has none or the line is torn. */
+function entrypointOf(line: string): string | null {
+  if (!line.includes('"entrypoint"')) return null
+  try {
+    const value = (JSON.parse(line) as { entrypoint?: unknown } | null)?.entrypoint
+    return typeof value === 'string' ? value : null
+  } catch {
+    return null
+  }
+}
 
 /**
  * Whether the session was last used in an Orca chat. Orca starts its Claude chats with
- * CLAUDE_CODE_ENTRYPOINT=orca, which Claude Code writes on every transcript line; a terminal writes
- * `cli`. A chat's row can still name the terminal the session ran in before.
+ * CLAUDE_CODE_ENTRYPOINT=orca, which Claude Code writes in its transcript lines; a terminal writes
+ * `cli`. The newest line that has one decides, read from the end of the file. A chat's row can still
+ * name the terminal the session ran in before.
  */
 export async function lastUsedInChat(transcript: string): Promise<boolean> {
   try {
     const file = await open(transcript, 'r')
     try {
-      const { size } = await file.stat()
-      const length = Math.min(size, TAIL_BYTES)
-      const { buffer } = await file.read(Buffer.alloc(length), 0, length, size - length)
-      return [...buffer.toString('utf8').matchAll(/"entrypoint":"([^"]*)"/g)].at(-1)?.[1] === 'orca'
+      // The pieces read so far of the line that starts before `position`.
+      let pieces: Buffer[] = []
+      let position = (await file.stat()).size
+      while (position > 0) {
+        const length = Math.min(position, READ_BYTES)
+        position -= length
+        const { buffer } = await file.read(Buffer.alloc(length), 0, length, position)
+        let end = length
+        for (let newline = buffer.lastIndexOf(10); newline >= 0; newline = end > 0 ? buffer.lastIndexOf(10, end - 1) : -1) {
+          const found = entrypointOf(Buffer.concat([buffer.subarray(newline + 1, end), ...pieces]).toString('utf8'))
+          if (found !== null) return found === 'orca'
+          pieces = []
+          end = newline
+        }
+        pieces.unshift(buffer.subarray(0, end))
+      }
+      return entrypointOf(Buffer.concat(pieces).toString('utf8')) === 'orca'
     } finally {
       await file.close()
     }
   } catch {
     return false
   }
+}
+
+async function isFolder(path: string): Promise<boolean> {
+  return stat(path).then(
+    (found) => found.isDirectory(),
+    () => false
+  )
 }
 
 async function sameFolder(a: string, b: string): Promise<boolean> {
@@ -394,11 +426,13 @@ async function switchLocked(
   })
 
   let sessions: OpenSession[] = []
+  let previous: string | null = null
   try {
     deps.progress('读取账号')
     const listed = await listAccounts(deps.run, deps.ccaccPath)
     if (!listed.accounts.some((account) => account.name === target)) throw new RefusedError(`ccacc 里没有名为 ${target} 的账号`)
     if (listed.active === target) throw new RefusedError(`${target} 已经是当前账号`)
+    previous = listed.active
     // Orca must start Claude under the login ccacc swaps.
     await checkOrcaClaudeAccount(deps)
     if (handoff) {
@@ -409,20 +443,6 @@ async function switchLocked(
   } catch (error) {
     return done({ error: (error as Error).message })
   }
-  // Told apart before the switch: a session with no transcript now has no conversation to resume.
-  const started = new Map<string, Started>()
-  const chats = new Set<string>()
-  for (const { sessionId, workspacePath } of sessions) {
-    const [transcript] = sessionId && SESSION_ID.test(sessionId) ? await findTranscripts(deps.claudeDir, sessionId) : []
-    if (!sessionId || !transcript) continue
-    if (await lastUsedInChat(transcript)) {
-      chats.add(sessionId)
-      continue
-    }
-    const folder = await startFolder(transcript)
-    started.set(sessionId, { elsewhere: folder && !(await sameFolder(folder, workspacePath)) ? folder : null })
-  }
-
   deps.progress(`切换到 ${target}（会关闭本机所有 Claude 进程）`)
   const answer = await deps.run(deps.ccaccPath, ['use', target, '--close-claude', ...(handoff ? ['--allow-handoff'] : [])], {
     // Never stopped: it kills Claude and moves files. The lock is held until ccacc ends by itself.
@@ -445,10 +465,13 @@ async function switchLocked(
   const leftOpen: SessionNote[] = []
   const openedSessions: OpenedSession[] = []
   for (const session of sessions) {
+    // Looked up only now: a conversation can be first written while ccacc runs.
+    const { sessionId } = session
+    const record = sessionId && SESSION_ID.test(sessionId) ? await findRecord(deps.claudeDir, sessionId, previous) : null
     // An Orca chat carries on by itself with its next message.
-    if (session.sessionId && chats.has(session.sessionId)) continue
+    if (record && (await lastUsedInChat(record.transcript))) continue
     deps.progress(`重新打开会话：${session.title}`)
-    const failed = await reopen(deps, session, started)
+    const failed = await reopen(deps, session, record)
     if (failed) {
       failures.push(failed)
       continue
@@ -460,27 +483,46 @@ async function switchLocked(
   return done({ ok: true, opened: openedSessions.length, openedSessions, failures: withHeadings(failures), leftOpen: withHeadings(leftOpen) })
 }
 
-/** A session with a conversation; `elsewhere` is its start folder when that is not the workspace's. */
-interface Started {
-  elsewhere: string | null
+/** Where a session's transcript is after the switch. */
+interface SessionRecord {
+  transcript: string
+  /** Under the new account; false when ccacc left it in the old account's folder. */
+  moved: boolean
+}
+
+async function findRecord(claudeDir: string, sessionId: string, previous: string | null): Promise<SessionRecord | null> {
+  const [moved] = await findTranscripts(claudeDir, sessionId)
+  if (moved) return { transcript: moved, moved: true }
+  const [kept] = previous ? await findTranscripts(join(claudeDir, 'accounts', previous), sessionId) : []
+  return kept ? { transcript: kept, moved: false } : null
 }
 
 /** Reopens one session in a new terminal of its workspace; a note says why when it could not. */
-async function reopen(deps: SwitchDeps, session: OpenSession, started: ReadonlyMap<string, Started>): Promise<SessionNote | null> {
+async function reopen(deps: SwitchDeps, session: OpenSession, record: SessionRecord | null): Promise<SessionNote | null> {
   const event = '没有重新打开'
   const { sessionId } = session
-  const known = sessionId ? started.get(sessionId) : undefined
-  if (!sessionId || !known) {
+  if (!sessionId || !record) {
     return sessionNote(session, event, '它还没有对话记录，没有内容可以接上。', '如果还要用，在这个工作区新开一个 Claude 就行。')
   }
-  const { elsewhere } = known
+  const folder = await startFolder(record.transcript)
+  // Set when the session was started in another folder than the workspace's.
+  const elsewhere = folder && !(await sameFolder(folder, session.workspacePath)) ? folder : null
   const command = resumeCommand(sessionId, elsewhere)
-  if ((await findTranscripts(deps.claudeDir, sessionId)).length === 0) {
+  if (!record.moved) {
     return sessionNote(
       session,
       event,
       'ccacc 没有把它的记录移到新账号，记录还留在原来的账号里。',
       '如果还要接着用它，切换回原来的账号，再在这个工作区的终端里运行下面的命令。',
+      command
+    )
+  }
+  if (elsewhere && !(await isFolder(elsewhere))) {
+    return sessionNote(
+      session,
+      event,
+      `它开始时所在的文件夹 ${elsewhere} 已经不在了，Claude 只能从那里接上这段对话。`,
+      '如果还要接着用它，先把这个文件夹恢复到原来的位置，再运行下面的命令。',
       command
     )
   }

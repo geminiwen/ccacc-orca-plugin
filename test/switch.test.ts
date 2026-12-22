@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { runProcess, type RunResult, type Runner } from '../src/run.ts'
 import { pidAlive } from '../src/lock.ts'
-import { parseAccountList, performSwitch, resumeCommand, summarize, supportsHandoff, withHeadings, type SwitchDeps } from '../src/switch.ts'
+import { lastUsedInChat, parseAccountList, performSwitch, resumeCommand, summarize, supportsHandoff, withHeadings, type SwitchDeps } from '../src/switch.ts'
 import { AGENTS, CHAT, LIST_JSON, makeClaudeDir, MISSING, RUNNING, transcript, WORKSPACES } from './support.ts'
 
 const SYSTEM_ACCOUNT = '{"ok":true,"result":{"accounts":[],"activeAccountId":null,"activeAccountIdsByRuntime":{"host":null,"wsl":{}}}}'
@@ -183,14 +183,70 @@ test('a resume Orca refuses, or answers with an existing terminal, gives the com
 test('a session started in another folder is resumed from that folder', async () => {
   for (const createResult of [undefined, refused('no room')]) {
     const { env, events, deps } = harness({ createResult })
-    writeFileSync(join(env.claudeDir, 'projects', '-fake-wt-one', `${RUNNING}.jsonl`), transcript(RUNNING, 'cli', "/fake/it's here"))
+    const folder = join(env.root, "it's here")
+    mkdirSync(folder)
+    writeFileSync(join(env.claudeDir, 'projects', '-fake-wt-one', `${RUNNING}.jsonl`), transcript(RUNNING, 'cli', folder))
     const result = await performSwitch(deps, 'home', { handoff: true })
-    const command = resumeCommand(RUNNING, "/fake/it's here")
-    assert.equal(command, `cd '/fake/it'\\''s here' && claude --resume ${RUNNING}`)
+    const command = resumeCommand(RUNNING, folder)
+    assert.equal(command, `cd '${env.root}/it'\\''s here' && claude --resume ${RUNNING}`)
     assert.ok(events.includes(`orca terminal create --worktree id:repo1::/fake/wt-one --command ${command}`))
     assert.ok(!events.some((e) => e.startsWith('agent.resume')))
     assert.equal(result.opened, createResult ? 0 : 1)
     assert.equal(result.failures[0]?.command, createResult ? command : undefined)
+  }
+})
+
+test('a session whose start folder is gone is reported: no terminal opened, old pane kept', async () => {
+  const { env, events, deps } = harness()
+  const folder = join(env.root, 'gone')
+  writeFileSync(join(env.claudeDir, 'projects', '-fake-wt-one', `${RUNNING}.jsonl`), transcript(RUNNING, 'cli', folder))
+  const result = await performSwitch(deps, 'home', { handoff: true })
+  assert.equal(result.opened, 0)
+  assert.equal(result.failures.length, 1)
+  assert.ok(result.failures[0]!.reason.includes(`${folder} 已经不在了`))
+  assert.match(events.at(-1)!, /^ccacc use/)
+})
+
+test('a conversation first written while ccacc runs is resumed, or reported as not moved', async () => {
+  const cases: [string[], number, RegExp | null][] = [
+    [['projects'], 1, null],
+    [['accounts', 'work', 'projects'], 0, /没有把它的记录移到新账号/]
+  ]
+  for (const [where, opened, reason] of cases) {
+    const { deps } = harness({
+      agents: rows({ terminalId: 't1', title: 'Fresh', sessionId: MISSING }),
+      onUse: (claudeDir) => {
+        const folder = join(claudeDir, ...where, '-fake-wt-one')
+        mkdirSync(folder, { recursive: true })
+        writeFileSync(join(folder, `${MISSING}.jsonl`), transcript(MISSING, 'cli', '/fake/wt-one'))
+      }
+    })
+    const result = await performSwitch(deps, 'home', { handoff: true })
+    assert.equal(result.opened, opened)
+    if (reason) assert.match(result.failures[0]!.reason, reason)
+    else assert.deepEqual(result.failures, [])
+  }
+})
+
+test('chat or terminal: the newest complete line with a top-level entrypoint decides', async () => {
+  const { env } = harness()
+  const path = join(env.root, 'entrypoints.jsonl')
+  const line = (entrypoint: string, extra: object = {}) => JSON.stringify({ entrypoint, ...extra })
+  const big = 'x'.repeat(300_000)
+  const cases: [string, string[], boolean][] = [
+    ['a last line longer than one read', [line('cli'), line('orca', { text: big })], true],
+    ['newer lines without one', [line('orca'), JSON.stringify({ text: big }), JSON.stringify({ text: '长'.repeat(200_000) })], true],
+    ['one nested in a tool result', [line('cli', { toolUseResult: { entrypoint: 'orca' } })], false],
+    ['one nested in a newer line without its own', [line('orca'), JSON.stringify({ toolUseResult: { entrypoint: 'cli' } })], true],
+    ['a torn last line', [line('cli'), '{"entrypoint":"orca","text":"cut'], false],
+    ['back in a terminal', [line('orca'), line('cli')], false],
+    ['none at all', ['{"type":"summary"}'], false]
+  ]
+  for (const [name, lines, chat] of cases) {
+    for (const end of ['', '\n']) {
+      writeFileSync(path, lines.join('\n') + end)
+      assert.equal(await lastUsedInChat(path), chat, name)
+    }
   }
 })
 
