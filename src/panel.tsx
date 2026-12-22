@@ -20,7 +20,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import { chatGroup, type Account, type ChatNote, type ListAnswer, type SessionNote, type SwitchResult, type WorkingAgent, type WorkingList } from './protocol.ts'
+import type { Account, ListAnswer, SessionNote, SwitchResult, WorkingAgent, WorkingList } from './protocol.ts'
 
 type ListState = { status: 'loading' } | ListAnswer
 
@@ -39,8 +39,11 @@ const working = atom<WorkingList>({ agents: [], unchecked: [] })
 const confirmedFor = atom<string | null>(null)
 const focusError = atom<string | null>(null)
 const clearError = atom<string | null>(null)
-/** Whether the switch hands each open Claude session over to a new one (the handoff files). */
-const inherit = atom(true)
+/**
+ * Whether the switch moves the current account's sessions to the new one. The panel is the only place
+ * that asks, so it starts unchecked and goes back to unchecked after each switch and account change.
+ */
+const handoff = atom(false)
 
 export function optionLabel(account: Account): string {
   return `${account.active ? '● ' : ''}${account.name} · ${account.plan ?? '未知套餐'}${account.active ? ' (当前)' : ''}`
@@ -146,6 +149,7 @@ function hasWorking(list: WorkingList): boolean {
 function select(name: string): void {
   set(selected, name)
   set(confirmedFor, null)
+  set(handoff, false)
 }
 
 async function refresh(): Promise<void> {
@@ -191,7 +195,7 @@ async function confirmSwitch(): Promise<void> {
   set(busy, true)
   set(step, '准备切换')
   try {
-    const answer = await plugin.request('ccacc.switch', { name, inherit: read(inherit), ...(force ? { force: true } : {}) })
+    const answer = await plugin.request('ccacc.switch', { name, handoff: read(handoff), ...(force ? { force: true } : {}) })
     if (answer.started) {
       set(confirmedFor, null)
     } else if (answer.working && hasWorking(answer.working)) {
@@ -214,6 +218,7 @@ async function confirmSwitch(): Promise<void> {
 export function setup(ctx: PanelContext): void {
   // A confirmation is only good for the panel the person saw it in.
   set(confirmedFor, null)
+  set(handoff, false)
   set(focusError, null)
   ctx.subscriptions.push(
     plugin.on('ccacc.switch.progress', ({ step: now }) => {
@@ -224,6 +229,7 @@ export function setup(ctx: PanelContext): void {
       set(busy, false)
       set(step, null)
       set(result, finished)
+      set(handoff, false)
       void refresh()
     }),
     on('agent.status.changed', () => {
@@ -248,52 +254,16 @@ function NoteList({ notes }: { notes: SessionNote[] }) {
           <Text size="xs" weight="medium">{`· ${note.heading ?? noteHeading(note)}`}</Text>
           <Text size="xs">{note.heading ? `原因：${note.reason}` : note.reason}</Text>
           {note.todo ? <Text size="xs">{`你要做的：${note.todo}`}</Text> : null}
+          {note.command ? (
+            <Box border radius="sm" padding="sm" background="card">
+              <Text size="xs">{note.command}</Text>
+            </Box>
+          ) : null}
         </Stack>
       ))}
     </Stack>
   )
 }
-
-/**
- * One sentence on why a chat's handoff did not go out, for a Collapsible's description: the first
- * sentence of its note, without the leading 「没发出去：」.
- */
-export function chatReason(what: string): string {
-  const first = what.replace(/^没发出去：/, '')
-  const end = first.indexOf('。')
-  return end >= 0 ? first.slice(0, end + 1) : first
-}
-
-/** What follows the first sentence of a chat's note (what it means for the chat), if anything. */
-function chatAfterReason(what: string): string {
-  const end = what.indexOf('。')
-  return end >= 0 ? what.slice(end + 1).trim() : ''
-}
-
-/**
- * Each chat whose handoff did not go out: one folded section per chat, named by the chat, with the
- * reason underneath; opened, what to do and the text to send.
- */
-function NotSentList({ chats }: { chats: ChatNote[] }) {
-  return (
-    <Stack gap="xs">
-      {chats.map((chat) => (
-        <Collapsible title={chat.label} description={chatReason(chat.what)} defaultOpen={false}>
-          <Stack gap="xs">
-            {chatAfterReason(chat.what) ? <Text size="xs">{chatAfterReason(chat.what)}</Text> : null}
-            <Text size="xs">{`你要做的：${chat.todo}`}</Text>
-            {chat.prompt ? (
-              <Box border radius="sm" padding="sm" background="card">
-                <Text size="xs">{chat.prompt}</Text>
-              </Box>
-            ) : null}
-          </Stack>
-        </Collapsible>
-      ))}
-    </Stack>
-  )
-}
-
 
 /** At most `max` characters, the cut marked with "…". */
 export function clip(text: string, max: number): string {
@@ -366,13 +336,10 @@ function ResultView({ value }: { value: SwitchResult }) {
   if (value.inherited === false) {
     return (
       <Callout tone="success" title={`已切换到 ${value.account}`}>
-        <Text size="sm">这次没有交接：没有整理交接文件，没有动任何聊天，也没有打开新会话。原来的 Claude 进程都已关闭。</Text>
+        <Text size="sm">会话记录没有移过去，还留在原来的账号里，切换回去就能接着用。原来的 Claude 进程都已关闭。</Text>
       </Callout>
     )
   }
-  const chats = value.chats ?? []
-  const sent = chats.filter((chat) => chatGroup(chat) === 'sent')
-  const notSent = chats.filter((chat) => chatGroup(chat) === 'not-sent')
   const opened = value.openedSessions ?? []
   return (
     <Callout tone="success" title={`已切换到 ${value.account}`}>
@@ -380,7 +347,7 @@ function ResultView({ value }: { value: SwitchResult }) {
         <Text size="sm">{resultSummary(value)}</Text>
         {value.failures.length > 0 ? (
           <Stack gap="xs">
-            <Text size="sm" weight="medium">{`没接上的会话（${value.failures.length}）`}</Text>
+            <Text size="sm" weight="medium">{`没有重新打开的会话（${value.failures.length}）`}</Text>
             <NoteList notes={value.failures} />
           </Stack>
         ) : null}
@@ -390,23 +357,8 @@ function ResultView({ value }: { value: SwitchResult }) {
             <NoteList notes={value.leftOpen} />
           </Stack>
         ) : null}
-        {notSent.length > 0 ? (
-          <Stack gap="xs">
-            <Text size="sm" weight="medium">{`没发出去的聊天（${notSent.length}）`}</Text>
-            <NotSentList chats={notSent} />
-          </Stack>
-        ) : null}
-        {sent.length > 0 ? (
-          <Collapsible title={`已发交接的聊天（${sent.length}）`} defaultOpen={false}>
-            <Stack gap="xs">
-              {sent.map((chat) => (
-                <Text size="xs">{`· ${chat.label}`}</Text>
-              ))}
-            </Stack>
-          </Collapsible>
-        ) : null}
         {opened.length > 0 ? (
-          <Collapsible title={`新开的终端会话（${opened.length}）`} defaultOpen={false}>
+          <Collapsible title={`重新打开的终端会话（${opened.length}）`} defaultOpen={false}>
             <Stack gap="xs">
               {opened.map((session) => (
                 <Text size="xs">{`· ${session.title || 'Claude'}（${session.workspace}，${session.id}）`}</Text>
@@ -419,19 +371,24 @@ function ResultView({ value }: { value: SwitchResult }) {
   )
 }
 
-/** The one line at the top of a finished switch: account, chats sent and not sent, new sessions. */
+/** The one line at the top of a finished switch. */
 export function resultSummary(value: SwitchResult): string {
-  const chats = value.chats ?? []
-  const sent = chats.filter((chat) => chatGroup(chat) === 'sent').length
-  const notSent = chats.length - sent
   const parts: string[] = []
-  if (sent > 0 && notSent > 0) parts.push(`${sent} 个聊天已发交接，${notSent} 个没发出去`)
-  else if (sent > 0) parts.push(`${sent} 个聊天已发交接`)
-  else if (notSent > 0) parts.push(`${notSent} 个聊天没发出去`)
-  if (value.opened > 0) parts.push(`新开了 ${value.opened} 个终端会话`)
+  if (value.opened > 0) parts.push(`重新打开了 ${value.opened} 个终端会话`)
   const todo = value.failures.length + value.leftOpen.length
   if (todo > 0) parts.push(`${todo} 个会话要你处理`)
   return `已切换到 ${value.account}。${parts.length > 0 ? `${parts.join('，')}。` : ''}`
+}
+
+/** What 允许交接 does, said before it is agreed to: the panel is the only place that asks. */
+function HandoffNote({ supported }: { supported: boolean }) {
+  return (
+    <Text size="xs" muted>
+      {supported
+        ? '勾选「允许交接」后，当前账号的全部会话记录都会移到新账号，不只是正在打开的这些。新账号所属组织的管理员可能可以看到这些内容。以后切换回来时，这些记录不会自动跟着回来。'
+        : '现在安装的 ccacc 不支持交接会话。请先把 ccacc 更新到 1.3.6 或更新的版本，再按刷新。'}
+    </Text>
+  )
 }
 
 function Details({ account }: { account: Account }) {
@@ -508,12 +465,13 @@ export default function Panel() {
         <IconButton icon="refresh" label="刷新账号列表" variant="ghost" onPress={refresh} />
         {/* Kept whole: the account picker gives up the width instead. */}
         <Box shrink={false}>
-          <Checkbox label="允许交接" checked={read(inherit)} disabled={isBusy} onChange={(checked) => set(inherit, checked)} />
+          <Checkbox label="允许交接" checked={state.handoff && read(handoff)} disabled={isBusy || !state.handoff} onChange={(checked) => set(handoff, checked)} />
         </Box>
         <Button variant="solid" tone="accent" disabled={switchDisabled} onPress={confirmSwitch}>
           {asking ? '仍然切换' : '确认切换'}
         </Button>
       </Row>
+      <HandoffNote supported={state.handoff} />
       {hasWorking(workingNow) && !isBusy ? <WorkingView list={workingNow} asking={asking} error={read(focusError)} /> : null}
       {chosen ? <Details account={chosen} /> : null}
       {isBusy ? <Spinner label={read(step) ?? '正在切换'} /> : null}

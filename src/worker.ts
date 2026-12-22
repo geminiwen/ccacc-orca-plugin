@@ -6,12 +6,10 @@ import { join } from 'node:path'
 import type { ClearAnswer, FocusAnswer, ListAnswer, SwitchAnswer, SwitchResult, SwitchState } from './protocol.ts'
 import { childPath, expandHome, runProcess } from './run.ts'
 import { liveLock } from './lock.ts'
-import { listAccounts, lockHeldMessage, performSwitch, summarize } from './switch.ts'
+import { listAccounts, lockHeldMessage, performSwitch, summarize, supportsHandoff } from './switch.ts'
 import { listWorkingAgents } from './working.ts'
-import { orcaAppPaths, orcaBridge } from './chat.ts'
 
 export const DEFAULT_CCACC_PATH = '~/.local/bin/ccacc'
-export const DEFAULT_HANDOFF_DIR = '/tmp/ccacc-handoff'
 
 const ORCA_CLIS = ['/Applications/Orca.app/Contents/Resources/bin/orca', '/usr/local/bin/orca']
 
@@ -43,11 +41,9 @@ export function commandExists(command: string, path: string = childPath()): bool
   })
 }
 
-/** Claude Code's config folder, as Claude Code finds it: CLAUDE_CONFIG_DIR, else ~/.claude. */
-export function claudePaths(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): { dir: string; json: string } {
-  const configured = env.CLAUDE_CONFIG_DIR?.trim()
-  if (configured) return { dir: configured, json: join(configured, '.claude.json') }
-  return { dir: join(home, '.claude'), json: join(home, '.claude.json') }
+/** The switch lock, shared by every worker process of this user (see lock.ts). */
+export function switchLockPath(home: string = homedir()): string {
+  return join(home, 'Library', 'Caches', 'ccacc-switcher', 'switch.lock')
 }
 
 function text(value: unknown, fallback: string): string {
@@ -80,7 +76,7 @@ export function interruptedResult(stored: StoredState, now = Date.now()): Switch
     ok: false,
     account: stored.account,
     error:
-      '上一次切换没有正常结束：插件进程在切换途中退出了。请先确认当前登录的是哪个账号（ccacc list）、哪些 Claude 会话还开着，再决定要不要重试。',
+      '上一次切换没有正常结束：插件进程在切换途中退出了。请先确认当前登录的是哪个账号（ccacc list），再决定要不要重试。被关掉的会话，可以在原来的工作区里运行 claude --resume 接着用。',
     opened: 0,
     failures: [],
     leftOpen: [],
@@ -96,13 +92,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const all = (await orca.settings.get()) as Record<string, unknown>
     return {
       ccaccPath: expandHome(text(all.ccaccPath, DEFAULT_CCACC_PATH)),
-      orcaPath: resolveOrcaPath(text(all.orcaPath, '')),
-      handoffDir: expandHome(text(all.handoffDir, DEFAULT_HANDOFF_DIR))
+      orcaPath: resolveOrcaPath(text(all.orcaPath, ''))
     }
   }
-  /** Beside the handoff folder, shared by every worker process (see lock.ts). */
-  const lockPathFor = (handoffDir: string) => `${handoffDir.replace(/\/+$/, '')}.lock`
-  const heldBySomeoneElse = async () => (running ? null : liveLock(lockPathFor((await settings()).handoffDir)))
+  const heldBySomeoneElse = async () => (running ? null : liveLock(switchLockPath()))
 
   const save = async (state: StoredState): Promise<void> => {
     try {
@@ -156,7 +149,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
       const listed = await listAccounts(runProcess, ccaccPath)
-      return { ok: true, active: listed.active, accounts: listed.accounts, busy }
+      return { ok: true, active: listed.active, accounts: listed.accounts, busy, handoff: await supportsHandoff(runProcess, ccaccPath) }
     } catch (error) {
       return { ok: false, error: (error as Error).message, busy }
     }
@@ -205,7 +198,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('ccacc.switch', async ({ name, force, inherit }): Promise<SwitchAnswer> => {
+  orca.panels.handle('ccacc.switch', async ({ name, force, handoff }): Promise<SwitchAnswer> => {
     if (typeof name !== 'string' || !name) return { started: false, reason: '没有选账号' }
     if (running) return { started: false, reason: '已经有一次切换在进行' }
     // Checked now, not from what the panel last showed: a switch would interrupt these agents, so
@@ -223,11 +216,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const config = await settings()
     // Checked after the last await, so two quick presses never start two switches.
     if (running) return { started: false, reason: '已经有一次切换在进行' }
-    const holder = await liveLock(lockPathFor(config.handoffDir))
+    const holder = await liveLock(switchLockPath())
     // Checked again after that await: performSwitch takes the lock itself, atomically.
     if (running) return { started: false, reason: '已经有一次切换在进行' }
     if (holder) return { started: false, reason: lockHeldMessage(holder) }
-    const claude = claudePaths()
     const startedAt = Date.now()
     const current = { job: null as unknown as Promise<SwitchResult>, account: name, startedAt, step: '准备切换' }
     running = current
@@ -238,12 +230,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         run: runProcess,
         ccaccPath: config.ccaccPath,
         orcaPath: config.orcaPath,
-        handoffDir: config.handoffDir,
-        claudeDir: claude.dir,
-        claudeJsonPath: claude.json,
-        lockPath: lockPathFor(config.handoffDir),
-        // CCACC_ORCA_EXEC: tests point it at an app that is not there, so no real Orca is touched.
-        chats: orcaBridge(runProcess, orcaAppPaths(process.env.CCACC_ORCA_EXEC || process.execPath)),
+        claudeDir: join(homedir(), '.claude'),
+        lockPath: switchLockPath(),
         progress: (step) => {
           current.step = step
           orca.panels.post('ccacc.switch.progress', { step })
@@ -251,12 +239,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         log: (message) => orca.log(message)
       },
       name,
-      { inherit: inherit !== false }
+      { handoff: handoff === true }
     ).catch(
       (error: unknown): SwitchResult => ({
         ok: false,
         account: name,
-        inherited: inherit !== false,
+        inherited: handoff === true,
         error: `切换中途出错：${(error as Error).message}`,
         opened: 0,
         failures: [],

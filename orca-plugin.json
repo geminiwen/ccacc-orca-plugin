@@ -3,7 +3,7 @@
   "id": "ccacc-switcher",
   "name": "ccacc 账号切换",
   "version": "0.1.7",
-  "description": "Switch the Claude Code login saved by ccacc from a sidebar panel, and hand each open Claude conversation over under the new account: Orca chats in place, terminal sessions in a new terminal.",
+  "description": "Switch the Claude Code login saved by ccacc from a sidebar panel, optionally moving the current account's sessions to the new one and reopening the open terminal sessions.",
   "author": {
     "name": "geminiwen"
   },
@@ -36,18 +36,10 @@
       {
         "key": "orcaPath",
         "title": "orca 命令行路径",
-        "description": "用来打开新会话、关闭旧终端。留空时用运行本插件的 Orca 自带的命令行。",
+        "description": "用来检查 Orca 的 Claude 账号、关闭旧终端。留空时用运行本插件的 Orca 自带的命令行。",
         "type": "string",
         "default": "",
         "placeholder": "/Applications/Orca.app/Contents/Resources/bin/orca"
-      },
-      {
-        "key": "handoffDir",
-        "title": "交接文件目录",
-        "description": "切换前把每个会话整理成 markdown 放在这里，新会话从这里读。",
-        "type": "string",
-        "default": "/tmp/ccacc-handoff",
-        "placeholder": "/tmp/ccacc-handoff"
       }
     ]
   },
@@ -60,6 +52,9 @@
     },
     {
       "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
     },
     {
       "kind": "history:read"

@@ -6,6 +6,7 @@ const LIST: ListAnswer = {
   ok: true,
   active: 'work',
   busy: false,
+  handoff: true,
   accounts: [
     { name: 'work', email: 'old@example.test', plan: 'Max', weeklyResetAt: 1797000000, loginExpiresAt: 1798000000, active: true },
     { name: 'home', email: 'new@example.test', plan: null, weeklyResetAt: 1797100000, loginExpiresAt: null, active: false }
@@ -15,6 +16,7 @@ const LIST: ListAnswer = {
 const DONE: SwitchResult = {
   ok: true,
   account: 'home',
+  inherited: true,
   opened: 2,
   openedSessions: [
     { title: 'Fix login', workspace: 'wt-one', id: '10000000' },
@@ -25,50 +27,29 @@ const DONE: SwitchResult = {
       title: 'Lost one',
       workspace: 'master',
       project: 'autory-service',
-      heading: 'autory-service 的 master 工作区里，有一个 Claude 终端没有交接',
-      reason: '插件没找到它之前的对话记录，所以没法整理交接内容。',
-      todo: '如果还要接着用它，打开这个终端，跟 Claude 简单说一下之前在做什么；不用的话就不用管。',
+      heading: 'autory-service 的 master 工作区里，有一个 Claude 终端没有重新打开',
+      reason: 'Orca 没能重新打开它（no room）。',
+      todo: '如果还要接着用它，在这个工作区的终端里运行下面的命令。',
+      command: 'claude --resume 40000000-0000-4000-8000-000000000004',
       id: '40000000'
     }
   ],
-  // A result saved before 0.1.4 has no heading: shown by title, workspace and id.
-  leftOpen: [{ title: 'Old plan', workspace: 'wt-one', reason: '插件没关掉原来那个休眠的终端', todo: '直接关掉它，不要唤醒。', id: '20000000' }],
-  chats: [
-    {
-      label: '开发温 的聊天「Home」',
-      title: 'Home',
-      workspace: '开发温',
-      bot: true,
-      orcaSessionId: '73b2ffd8-0000-4000-8000-000000000000',
-      status: 'sent',
-      what: '已发交接：清空后把交接的话发给了它。',
-      todo: '不用处理。'
-    },
-    {
-      label: 'main 里的聊天「修登录」',
-      title: '修登录',
-      workspace: 'main',
-      bot: false,
-      orcaSessionId: 'b85511d9-0000-4000-8000-000000000000',
-      status: 'not-sent',
-      what: '没发出去：已经清空了，但交接的话没发进去（原因：refused）。现在它不记得之前在做什么。',
-      todo: '请打开这个聊天，把下面这段话发给它。',
-      handoffPath: '/tmp/ccacc-handoff/chat-b85511d9.md',
-      prompt: '这个聊天之前的工作记录在 /tmp/ccacc-handoff/chat-b85511d9.md，请读一下，读完只回复「已接上」。'
-    },
-    {
-      label: 'main 里的聊天「查日志」',
-      title: '查日志',
-      workspace: 'main',
-      bot: false,
-      orcaSessionId: 'd0000000-0000-4000-8000-000000000000',
-      status: 'sent',
-      what: '已发交接：清空后把交接的话发给了它。',
-      todo: '不用处理。'
-    }
-  ],
+  leftOpen: [],
   finishedAt: 1
 }
+
+/** What 0.1.7 stored: chats, and notes without a heading or a command. */
+const STORED_BY_0_1_7 = {
+  ok: true,
+  account: 'home',
+  opened: 1,
+  openedSessions: [{ title: 'Fix login', workspace: 'wt-one', id: '10000000' }],
+  failures: [],
+  leftOpen: [{ title: 'Old plan', workspace: 'wt-one', reason: '插件没关掉原来那个休眠的终端', todo: '直接关掉它，不要唤醒。', id: '20000000' }],
+  chats: [{ label: 'main 里的聊天「修登录」', title: '修登录', workspace: 'main', bot: false, orcaSessionId: 'b8', status: 'not-sent', what: '没发出去：x。', todo: 'y' }],
+  chatFallback: 'z',
+  finishedAt: 1
+} as SwitchResult
 
 const IDLE: SwitchState = { running: false, account: null, startedAt: null, step: null, result: null }
 
@@ -166,44 +147,31 @@ test('busy while switching, then shows the result', async () => {
   await panel.press(switchButton)
   assert.equal(panel.find(switchButton)?.disabled, true)
   assert.equal(panel.find({ label: '账号' })?.disabled, true)
-  await panel.post('ccacc.switch.progress', { step: '打开新会话：Fix login' })
-  assert.ok(panel.find({ label: '打开新会话：Fix login' }))
+  await panel.post('ccacc.switch.progress', { step: '重新打开会话：Fix login' })
+  assert.ok(panel.find({ label: '重新打开会话：Fix login' }))
 
   await panel.post('ccacc.switch.finished', DONE)
   assert.ok(panel.find({ text: /已切换到 home/ }))
-  // One line on top; chats and new sessions in folded sections.
-  assert.ok(panel.find({ text: '已切换到 home。2 个聊天已发交接，1 个没发出去，新开了 2 个终端会话，2 个会话要你处理。' }))
-  // Each line says which session, what happened and what to do.
-  assert.ok(panel.find({ text: '· autory-service 的 master 工作区里，有一个 Claude 终端没有交接' }))
-  assert.ok(panel.find({ text: '原因：插件没找到它之前的对话记录，所以没法整理交接内容。' }))
-  assert.ok(panel.find({ text: '你要做的：如果还要接着用它，打开这个终端，跟 Claude 简单说一下之前在做什么；不用的话就不用管。' }))
-  assert.ok(!panel.find({ text: /40000000/ }))
-  assert.ok(panel.find({ text: /需要你处理的会话（1）/ }))
-  assert.ok(panel.find({ text: /Old plan（wt-one，20000000）/ }))
-  assert.ok(panel.find({ text: '你要做的：直接关掉它，不要唤醒。' }))
-  assert.ok(panel.find({ text: /没发出去的聊天（1）/ }))
+  assert.ok(panel.find({ text: '已切换到 home。重新打开了 2 个终端会话，1 个会话要你处理。' }))
+  // Each note says which session, what happened, what to do, and the command.
+  assert.ok(panel.find({ text: '· autory-service 的 master 工作区里，有一个 Claude 终端没有重新打开' }))
+  assert.ok(panel.find({ text: '原因：Orca 没能重新打开它（no room）。' }))
+  assert.ok(panel.find({ text: '你要做的：如果还要接着用它，在这个工作区的终端里运行下面的命令。' }))
+  assert.ok(panel.find({ text: 'claude --resume 40000000-0000-4000-8000-000000000004' }))
   const folds = panel.findAll({ type: 'Collapsible' })
-  assert.deepEqual(
-    folds.map((c) => [c.props.title, c.props.description ?? null]),
-    [
-      ['main 里的聊天「修登录」', '已经清空了，但交接的话没发进去（原因：refused）。'],
-      ['已发交接的聊天（2）', null],
-      ['新开的终端会话（2）', null]
-    ]
-  )
-  // Folded by default: none of them opens on its own.
-  for (const fold of folds) assert.ok(fold.props.defaultOpen !== true && fold.props.open !== true, String(fold.props.title))
-  // Inside the chat's section: what it means, what to do, and the text to send.
-  const [notSent, sentFold, openedFold] = folds
-  const inside = (fold: typeof notSent) => JSON.stringify(fold)
-  assert.match(inside(notSent!), /你要做的：请打开这个聊天，把下面这段话发给它。/)
-  assert.match(inside(notSent!), /这个聊天之前的工作记录在/)
-  assert.match(inside(sentFold!), /· 开发温 的聊天「Home」/)
-  assert.match(inside(sentFold!), /· main 里的聊天「查日志」/)
-  assert.match(inside(openedFold!), /· Fix login（wt-one，10000000）/)
-  for (const gone of [/需要你确认/, /另开了新聊天/, /没有动的聊天/, /已在原聊天里接上/]) assert.ok(!panel.find({ text: gone }))
-  assert.ok(!panel.find({ text: /手动关闭的旧标签页/ }))
+  assert.deepEqual(folds.map((c) => c.props.title), ['重新打开的终端会话（2）'])
+  assert.ok(folds[0]!.props.defaultOpen !== true)
+  assert.match(JSON.stringify(folds[0]), /· Fix login（wt-one，10000000）/)
   assert.equal(panel.find(switchButton)?.disabled, false)
+})
+
+test('a result stored by the previous version still shows', async () => {
+  panel = await mount(panelModule, {
+    host: host(LIST, { 'ccacc.state': () => ({ ...IDLE, account: 'home', startedAt: 1, result: STORED_BY_0_1_7 }) })
+  })
+  assert.ok(callouts(panel).includes('已切换到 home'))
+  assert.ok(panel.find({ text: /Old plan（wt-one，20000000）/ }))
+  assert.deepEqual(panel.errors, [])
 })
 
 test('a panel opened during a running switch shows it as busy', async () => {
@@ -285,7 +253,7 @@ test('a failed switch shows the ccacc error', async () => {
 })
 
 test('empty and error states', async () => {
-  panel = await mount(panelModule, { host: host({ ok: true, active: null, accounts: [], busy: false }) })
+  panel = await mount(panelModule, { host: host({ ok: true, active: null, accounts: [], busy: false, handoff: true }) })
   assert.ok(panel.find({ label: 'ccacc 里还没有保存的账号' }))
   await panel.unmount()
 
@@ -373,26 +341,44 @@ test('a failed 查看 is shown under the list', async () => {
   assert.ok(panel.find({ text: '没能打开它：gone' }))
 })
 
-test('允许交接 starts checked; unchecked, the switch asks for no handoff and says so when done', async () => {
+const handoffBox = { type: 'Checkbox', label: '允许交接' } as const
+
+test('允许交接 starts unchecked, says what it does, and is passed on only when checked', async () => {
   const switches: unknown[] = []
   panel = await mount(panelModule, {
-    host: host(LIST, {
+    host: host(MULTI, {
       'ccacc.switch': (input: unknown) => {
         switches.push(input)
         return { started: true }
       }
     })
   })
-  const box = { type: 'Checkbox', label: '允许交接' } as const
-  assert.equal(panel.find(box)?.props.checked, true)
-  await panel.toggle(box)
-  assert.equal(panel.find(box)?.props.checked, false)
+  assert.equal(panel.find(handoffBox)?.props.checked, false)
+  for (const said of [/全部会话记录都会移到新账号/, /组织的管理员可能可以看到/, /不会自动跟着回来/]) assert.ok(panel.find({ text: said }))
+  // Agreeing is for the account shown: choosing another one unchecks it.
+  await panel.toggle(handoffBox)
+  await panel.select({ label: '账号' }, 'other')
+  assert.equal(panel.find(handoffBox)?.props.checked, false)
+  await panel.toggle(handoffBox)
   await panel.press(switchButton)
-  assert.deepEqual(switches, [{ name: 'home', inherit: false }])
-  await panel.post('ccacc.switch.finished', { ...DONE, inherited: false, opened: 0, failures: [], leftOpen: [] })
-  assert.ok(callouts(panel).includes('已切换到 home'))
-  assert.ok(panel.find({ text: /这次没有交接/ }))
-  assert.equal(panel.find({ text: /打开了/ }), null)
+  assert.deepEqual(switches, [{ name: 'other', handoff: true }])
+  // And it does not stay checked for the next switch.
+  await panel.post('ccacc.switch.finished', DONE)
+  assert.equal(panel.find(handoffBox)?.props.checked, false)
+})
+
+test('with a ccacc that cannot hand over, 允许交接 is disabled and says to update', async () => {
+  panel = await mount(panelModule, { host: host({ ...LIST, handoff: false } as ListAnswer) })
+  assert.equal(panel.find(handoffBox)?.disabled, true)
+  assert.ok(panel.find({ text: /请先把 ccacc 更新到 1\.3\.6/ }))
+  assert.equal(panel.find(switchButton)?.disabled, false)
+})
+
+test('a switch without handoff says where the sessions are', async () => {
+  panel = await mount(panelModule, { host: host(LIST) })
+  await panel.post('ccacc.switch.finished', { ...DONE, inherited: false, opened: 0, failures: [] })
+  assert.ok(panel.find({ text: /会话记录没有移过去，还留在原来的账号里/ }))
+  assert.equal(panel.find({ text: /重新打开了/ }), null)
 })
 
 test('confirm: with agents working, the first press only asks; 仍然切换 switches', async () => {
@@ -407,7 +393,7 @@ test('confirm: with agents working, the first press only asks; 仍然切换 swit
     })
   })
   await panel.press(switchButton)
-  assert.deepEqual(switches, [{ name: 'home', inherit: true }])
+  assert.deepEqual(switches, [{ name: 'home', handoff: false }])
   assert.ok(callouts(panel).includes('有 1 个 Claude 正在工作'))
   await openWorking(panel)
   assert.ok(keyValues(panel).some((kv) => kv['任务'] === 'Fix login'))
@@ -420,7 +406,7 @@ test('confirm: with agents working, the first press only asks; 仍然切换 swit
   assert.ok(!callouts(panel).includes('没有开始切换'))
 
   await panel.press({ role: 'button', text: '仍然切换' })
-  assert.deepEqual(switches, [{ name: 'home', inherit: true }, { name: 'home', inherit: true, force: true }])
+  assert.deepEqual(switches, [{ name: 'home', handoff: false }, { name: 'home', handoff: false, force: true }])
   assert.equal(panel.find(switchButton)?.disabled, true)
 })
 
@@ -435,7 +421,7 @@ test('confirm: with no agent working, one press switches', async () => {
     })
   })
   await panel.press(switchButton)
-  assert.deepEqual(switches, [{ name: 'home', inherit: true }])
+  assert.deepEqual(switches, [{ name: 'home', handoff: false }])
   assert.equal(panel.find(switchButton)?.disabled, true)
   assert.ok(!callouts(panel).some((t) => /Claude 正在工作/.test(t)))
 })
@@ -518,7 +504,7 @@ test('confirm: choosing another account drops the pending confirmation; force on
   assert.ok(panel.find(switchButton))
   await panel.press(switchButton)
   await panel.press({ role: 'button', text: '仍然切换' })
-  assert.deepEqual(switches, [{ name: 'home', inherit: true }, { name: 'other', inherit: true }, { name: 'home', inherit: true }, { name: 'home', inherit: true, force: true }])
+  assert.deepEqual(switches, [{ name: 'home', handoff: false }, { name: 'other', handoff: false }, { name: 'home', handoff: false }, { name: 'home', handoff: false, force: true }])
 })
 
 test('confirm: refreshing the list drops the pending confirmation', async () => {
@@ -529,7 +515,7 @@ test('confirm: refreshing the list drops the pending confirmation', async () => 
   await panel.press({ label: '刷新账号列表' })
   assert.equal(panel.find({ role: 'button', text: '仍然切换' }), null)
   await panel.press(switchButton)
-  assert.deepEqual(switches, [{ name: 'home', inherit: true }, { name: 'home', inherit: true }])
+  assert.deepEqual(switches, [{ name: 'home', handoff: false }, { name: 'home', handoff: false }])
 })
 
 test('workspaces that could not be checked are named, and need the second press', async () => {
@@ -548,5 +534,5 @@ test('workspaces that could not be checked are named, and need the second press'
   assert.ok(callouts(panel).includes('没法确认有没有 Claude 正在工作'))
   assert.ok(panel.find({ text: '读不到这些工作区的 agent 列表：wt-two' }))
   await panel.press({ role: 'button', text: '仍然切换' })
-  assert.deepEqual(switches, [{ name: 'home', inherit: true }, { name: 'home', inherit: true, force: true }])
+  assert.deepEqual(switches, [{ name: 'home', handoff: false }, { name: 'home', handoff: false, force: true }])
 })

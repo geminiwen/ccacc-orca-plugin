@@ -1,24 +1,24 @@
 // The real worker over a mock host, running fake ccacc and orca scripts as child processes.
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import * as main from '../src/worker.ts'
-import { commandExists } from '../src/worker.ts'
-import { STATE_KEY } from '../src/worker.ts'
-import { AGENTS, makeClaudeDir, makeFakeClis, WORKSPACES } from './support.ts'
+import { commandExists, STATE_KEY, switchLockPath } from '../src/worker.ts'
+import { AGENTS, makeClaudeDir, makeFakeClis, RUNNING, WORKSPACES } from './support.ts'
 
 function setup() {
   const env = makeClaudeDir()
   const clis = makeFakeClis(env.root)
-  process.env.CLAUDE_CONFIG_DIR = env.claudeDir
-  // No real Orca app: the chat bridge finds no internals and chats get new chats, as before 0.1.3.
-  process.env.CCACC_ORCA_EXEC = join(env.root, 'NoOrca.app', 'Contents', 'MacOS', 'NoOrca')
+  // The worker finds ~/.claude and the switch lock through HOME.
+  process.env.HOME = env.root
+  if (!switchLockPath().startsWith(env.root)) throw new Error('the tests would use the real home folder')
   const host = mockHost({
-    settings: { ccaccPath: clis.ccacc, orcaPath: clis.orca, handoffDir: env.handoffDir },
+    settings: { ccaccPath: clis.ccacc, orcaPath: clis.orca },
     results: {
       'workspace.list': () => WORKSPACES,
-      'agents.list': (params: { workspaceId: string }) => AGENTS[params.workspaceId]
+      'agents.list': (params: { workspaceId: string }) => AGENTS[params.workspaceId],
+      'agent.resume': () => ({ terminalId: 'term_new', started: true })
     }
   })
   return { env, clis, host }
@@ -41,6 +41,7 @@ test('lists ccacc accounts through the configured path', async () => {
   assert.equal(answer.ok, true)
   if (answer.ok) {
     assert.equal(answer.active, 'work')
+    assert.equal(answer.handoff, true)
     assert.deepEqual(
       answer.accounts.map((a) => [a.name, a.plan, a.active]),
       [
@@ -50,6 +51,15 @@ test('lists ccacc accounts through the configured path', async () => {
     )
   }
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('a ccacc whose help has no --allow-handoff is listed as not supporting it', async () => {
+  const { clis, host } = setup()
+  writeFileSync(join(clis.log, '..', 'no-handoff'), '')
+  const worker = await mountWorker(main, { host })
+  const answer = await worker.request('ccacc.list')
+  assert.equal(answer.ok && answer.handoff, false)
   await worker.deactivate()
 })
 
@@ -130,21 +140,21 @@ test('switch: refuses while Claude agents work, unless forced', async () => {
   await worker.deactivate()
 })
 
-test('switch: runs ccacc use, opens new sessions with the orca CLI, closes the running pane, notifies', async () => {
+test('switch: with handoff, passes the flag, resumes the open terminal, closes its old pane, notifies', async () => {
   const { clis, host } = setup()
   const worker = await mountWorker(main, { host })
-  assert.deepEqual(await worker.request('ccacc.switch', { name: 'home', force: true }), { started: true })
+  assert.deepEqual(await worker.request('ccacc.switch', { name: 'home', force: true, handoff: true }), { started: true })
   const result = await finished(worker)
   assert.equal(result.ok, true)
-  // Two terminals; the chat gets no new chat (no Orca internals here), it is listed instead.
-  assert.equal(result.opened, 2)
-
-  const calls = readFileSync(clis.log, 'utf8').trim().split('\n')
-  assert.equal(calls[0], 'ccacc list --json')
-  assert.equal(calls[1], 'orca account list --agent claude --json')
-  assert.equal(calls[2], 'ccacc use home --close-claude')
-  assert.equal(calls.filter((c) => c.startsWith('orca agent launch --agent claude')).length, 2)
-  assert.ok(calls.includes('orca terminal close --terminal term_running --json'))
+  assert.equal(result.opened, 1)
+  assert.deepEqual(readFileSync(clis.log, 'utf8').trim().split('\n'), [
+    'ccacc list --json',
+    'orca account list --agent claude --json',
+    'ccacc use home --close-claude --allow-handoff',
+    'orca terminal show --terminal term_running --json',
+    'orca terminal close --terminal term_running --json'
+  ])
+  assert.deepEqual(host.callsOf('agent.resume'), [{ workspaceId: 'repo1::/fake/wt-one', agent: 'claude', sessionId: RUNNING }])
 
   const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
   assert.equal(notes.length, 1)
@@ -158,6 +168,17 @@ test('switch: runs ccacc use, opens new sessions with the orca CLI, closes the r
   await worker.deactivate()
 })
 
+test('switch: without handoff the flag is not passed and nothing is reopened', async () => {
+  const { clis, host } = setup()
+  const worker = await mountWorker(main, { host })
+  await worker.request('ccacc.switch', { name: 'home', force: true })
+  const result = await finished(worker)
+  assert.equal(result.inherited, false)
+  assert.match(readFileSync(clis.log, 'utf8'), /ccacc use home --close-claude\n$/)
+  assert.deepEqual(host.callsOf('agent.resume'), [])
+  await worker.deactivate()
+})
+
 test('switch: a failing ccacc use launches nothing and reports the error', async () => {
   const { clis, host } = setup()
   writeFileSync(join(clis.log, '..', 'fail-use'), '')
@@ -165,7 +186,7 @@ test('switch: a failing ccacc use launches nothing and reports the error', async
   await worker.request('ccacc.switch', { name: 'home', force: true })
   const result = await finished(worker)
   assert.equal(result.ok, false)
-  assert.equal(result.error, 'ccacc use 失败：ccacc: no such account')
+  assert.match(String(result.error), /^ccacc use 失败：ccacc: no such account/)
   const calls = readFileSync(clis.log, 'utf8')
   assert.ok(!calls.includes('orca agent') && !calls.includes('orca terminal'))
   const notes = host.callsOf('notifications.show') as { title: string }[]
@@ -223,11 +244,12 @@ test('while a switch runs, state says running', async () => {
 
 test('a switch held by another (restarted-away) process shows as running and blocks a new one', async () => {
   const { spawn } = await import('node:child_process')
-  const { env, host } = setup()
+  const { host } = setup()
   const sleeper = spawn('sleep', ['30'], { stdio: 'ignore' })
   try {
     // The previous worker died; its ccacc child (here: sleeper) still runs and holds the lock.
-    writeFileSync(`${env.handoffDir}.lock`, JSON.stringify({ pids: [999999, sleeper.pid], account: 'home', startedAt: 5 }))
+    mkdirSync(join(switchLockPath(), '..'), { recursive: true })
+    writeFileSync(switchLockPath(), JSON.stringify({ pids: [999999, sleeper.pid], account: 'home', startedAt: 5 }))
     const seeded = mockHost({
       storage: { [STATE_KEY]: { running: true, account: 'home', startedAt: 5, result: null } },
       settings: host.data().settings as Record<string, string>
