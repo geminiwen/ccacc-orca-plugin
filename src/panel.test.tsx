@@ -370,7 +370,7 @@ test('允许交接 starts unchecked, says what it does, and is passed on only wh
 test('with a ccacc that cannot hand over, 允许交接 is disabled and says to update', async () => {
   panel = await mount(panelModule, { host: host({ ...LIST, handoff: false } as ListAnswer) })
   assert.equal(panel.find(handoffBox)?.disabled, true)
-  assert.ok(panel.find({ text: /请先把 ccacc 更新到 1\.3\.6/ }))
+  assert.ok(panel.find({ text: /请先把 ccacc 更新到 1\.3\.7/ }))
   assert.equal(panel.find(switchButton)?.disabled, false)
 })
 

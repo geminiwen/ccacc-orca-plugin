@@ -116,7 +116,7 @@ worker stopped midway is shown as interrupted.
 
 - Orca 1.4.300 or newer.
 - ccacc 1.3.3 or newer: the plugin needs `ccacc list --json` and
-  `ccacc use <name> --close-claude`, added in ccacc 1.3.3. 允许交接 needs 1.3.6 or newer. With a ccacc older than 1.3.3 the panel shows "ccacc list --json 的输出不是 JSON".
+  `ccacc use <name> --close-claude`, added in ccacc 1.3.3. 允许交接 needs 1.3.7 or newer (1.3.6 has the option, but can lose sessions if a switch is interrupted). With a ccacc older than 1.3.3 the panel shows "ccacc list --json 的输出不是 JSON".
 - macOS. The plugin starts `ccacc` and Orca's own `orca` command line as child processes.
 
 ## Install
