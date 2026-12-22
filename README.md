@@ -17,11 +17,11 @@ A switch closes every running Claude process on this Mac, including ones outside
 ### 允许交接 (hand sessions over)
 
 Unchecked, the plugin runs `ccacc use <name> --close-claude`. Conversations already under way, Orca
-chats included, stay with the old account and can only be continued after switching back. The panel
-says so.
+chats included, stay with the old account and can only be continued after switching back.
+The result says so.
 
 Checked, it adds `--allow-handoff`, and ccacc moves the old account's sessions to the new one. The
-panel says this next to the checkbox, because ccacc does not ask again:
+panel sums this up in one line once the box is checked, because ccacc does not ask again:
 
 - **all** of the current account's session history moves, not only the sessions that are open;
 - the admins of the new account's organisation may be able to read it;

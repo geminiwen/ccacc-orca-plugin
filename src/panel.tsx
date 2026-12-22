@@ -380,14 +380,12 @@ export function resultSummary(value: SwitchResult): string {
   return `已切换到 ${value.account}。${parts.length > 0 ? `${parts.join('，')}。` : ''}`
 }
 
-/** What 允许交接 does, said before it is agreed to: the panel is the only place that asks. */
-function HandoffNote({ supported }: { supported: boolean }) {
+/** One line under the row, only when it matters: 允许交接 is checked, or this ccacc cannot do it. */
+function HandoffNote({ supported, checked }: { supported: boolean; checked: boolean }) {
+  if (supported && !checked) return null
   return (
     <Text size="xs" muted>
-      {'不勾选的话，已经开始的对话（包括 Orca 里的聊天）要切换回原来的账号才能继续。'}
-      {supported
-        ? '勾选「允许交接」后，当前账号的全部会话记录都会移到新账号，不只是正在打开的这些。新账号所属组织的管理员可能可以看到这些内容。以后切换回来时，这些记录不会自动跟着回来。'
-        : '现在安装的 ccacc 不支持交接会话。请先把 ccacc 更新到 1.3.7 或更新的版本，再按刷新。'}
+      {supported ? '会移走当前账号的全部会话，新账号的组织管理员可能看得到。' : '交接需要 ccacc 1.3.7 或更新的版本，请先更新。'}
     </Text>
   )
 }
@@ -472,7 +470,7 @@ export default function Panel() {
           {asking ? '仍然切换' : '确认切换'}
         </Button>
       </Row>
-      <HandoffNote supported={state.handoff} />
+      <HandoffNote supported={state.handoff} checked={read(handoff)} />
       {hasWorking(workingNow) && !isBusy ? <WorkingView list={workingNow} asking={asking} error={read(focusError)} /> : null}
       {chosen ? <Details account={chosen} /> : null}
       {isBusy ? <Spinner label={read(step) ?? '正在切换'} /> : null}
