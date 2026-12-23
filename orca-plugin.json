@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "ccacc-switcher",
   "name": "ccacc 账号切换",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Switch the Claude Code login saved by ccacc from a sidebar panel, optionally moving the current account's sessions to the new one and reopening the open terminal sessions.",
   "author": {
     "name": "geminiwen"
