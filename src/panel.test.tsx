@@ -71,6 +71,11 @@ function host(list: ListAnswer | (() => ListAnswer), extra: Record<string, unkno
 
 const switchButton = { role: 'button', text: '确认切换' } as const
 
+/** The panel starts on the active account: choose the other one, so there is something to switch to. */
+async function pickHome(p: TestPanel): Promise<void> {
+  await p.select({ label: '账号' }, 'home')
+}
+
 /** The titles of the Callouts drawn now. */
 function callouts(p: TestPanel): string[] {
   return p.findAll({ type: 'Callout' }).map((c) => String(c.props.title))
@@ -108,7 +113,7 @@ test('time and expiry formatting', () => {
   assert.equal(panelModule.expiryTone(s + 30 * 86400, now), undefined)
 })
 
-test('lists accounts as "name · plan" with the active one marked, and picks a non-active one', async () => {
+test('lists accounts as "name · plan" with the active one marked, and starts on the active one', async () => {
   panel = await mount(panelModule, { host: host(LIST) })
   const select = panel.find({ label: '账号' })
   assert.ok(select)
@@ -117,7 +122,9 @@ test('lists accounts as "name · plan" with the active one marked, and picks a n
     options.map((o) => o.label),
     ['● work · Max (当前)', 'home · 未知套餐']
   )
-  assert.equal(panel.valueOf({ label: '账号' }), 'home')
+  assert.equal(panel.valueOf({ label: '账号' }), 'work')
+  assert.equal(panel.find(switchButton)?.disabled, true)
+  await pickHome(panel)
   const details = detailsOf(panel)
   assert.equal(details['账号名称'], 'home')
   assert.equal(details['套餐'], '未知')
@@ -134,16 +141,30 @@ test('lists accounts as "name · plan" with the active one marked, and picks a n
 
 test('the button is disabled when the active account is selected', async () => {
   panel = await mount(panelModule, { host: host(LIST) })
-  await panel.select({ label: '账号' }, 'work')
   assert.equal(panel.find(switchButton)?.disabled, true)
   const details = detailsOf(panel)
   assert.equal(details['账号名称'], 'work（当前）')
   assert.equal(details['邮箱'], 'old@example.test')
 })
 
+test('a refresh follows the active account, but keeps an account the person chose', async () => {
+  let answer: ListAnswer = MULTI
+  const activate = (name: string): ListAnswer =>
+    MULTI.ok ? { ...MULTI, active: name, accounts: MULTI.accounts.map((a) => ({ ...a, active: a.name === name })) } : MULTI
+  panel = await mount(panelModule, { host: host(() => answer) })
+  answer = activate('other')
+  await panel.press({ label: '刷新账号列表' })
+  assert.equal(panel.valueOf({ label: '账号' }), 'other')
+  await pickHome(panel)
+  answer = activate('work')
+  await panel.press({ label: '刷新账号列表' })
+  assert.equal(panel.valueOf({ label: '账号' }), 'home')
+})
+
 test('busy while switching, then shows the result', async () => {
   const h = host(LIST)
   panel = await mount(panelModule, { host: h })
+  await pickHome(panel)
   await panel.press(switchButton)
   assert.equal(panel.find(switchButton)?.disabled, true)
   assert.equal(panel.find({ label: '账号' })?.disabled, true)
@@ -199,6 +220,7 @@ test('the panel is not left busy when the worker died mid-switch', async () => {
     result: { ...DONE, ok: false, error: '上一次切换没有正常结束', opened: 0, failures: [], leftOpen: [], finishedAt: 2 }
   }
   await panel.press({ label: '刷新账号列表' })
+  await pickHome(panel)
   assert.equal(panel.find(switchButton)?.disabled, false)
   assert.ok(panel.find({ text: /上一次切换没有正常结束/ }))
 })
@@ -240,6 +262,7 @@ test('a refused start is shown and the button comes back', async () => {
   panel = await mount(panelModule, {
     host: host(LIST, { 'ccacc.switch': () => ({ started: false, reason: '已经有一次切换在进行' }) })
   })
+  await pickHome(panel)
   await panel.press(switchButton)
   assert.ok(panel.find({ text: /已经有一次切换在进行/ }))
   assert.equal(panel.find(switchButton)?.disabled, false)
@@ -371,6 +394,7 @@ test('允许交接 starts unchecked, says what it does, and is passed on only wh
 
 test('with a ccacc that cannot hand over, 允许交接 is disabled and says to update', async () => {
   panel = await mount(panelModule, { host: host({ ...LIST, handoff: false } as ListAnswer) })
+  await pickHome(panel)
   assert.equal(panel.find(handoffBox)?.disabled, true)
   assert.ok(panel.find({ text: /交接需要 ccacc 1\.3\.7/ }))
   assert.equal(panel.find(switchButton)?.disabled, false)
@@ -394,6 +418,7 @@ test('confirm: with agents working, the first press only asks; 仍然切换 swit
       }
     })
   })
+  await pickHome(panel)
   await panel.press(switchButton)
   assert.deepEqual(switches, [{ name: 'home', handoff: false }])
   assert.ok(callouts(panel).includes('有 1 个 Claude 正在工作'))
@@ -422,6 +447,7 @@ test('confirm: with no agent working, one press switches', async () => {
       }
     })
   })
+  await pickHome(panel)
   await panel.press(switchButton)
   assert.deepEqual(switches, [{ name: 'home', handoff: false }])
   assert.equal(panel.find(switchButton)?.disabled, true)
@@ -495,6 +521,7 @@ test('confirm: choosing another account drops the pending confirmation; force on
     return input.force ? { started: true } : { started: false, reason: '有 1 个 Claude 正在工作', working: { agents: [PANE], unchecked: [] } }
   }
   panel = await mount(panelModule, { host: host(MULTI, { 'ccacc.switch': switchHandler }) })
+  await pickHome(panel)
   await panel.press(switchButton)
   assert.ok(panel.find({ role: 'button', text: '仍然切换' }))
   await panel.select({ label: '账号' }, 'other')
@@ -512,6 +539,7 @@ test('confirm: choosing another account drops the pending confirmation; force on
 test('confirm: refreshing the list drops the pending confirmation', async () => {
   const switches: unknown[] = []
   panel = await mount(panelModule, { host: refusingHost(switches) })
+  await pickHome(panel)
   await panel.press(switchButton)
   assert.ok(panel.find({ role: 'button', text: '仍然切换' }))
   await panel.press({ label: '刷新账号列表' })
@@ -532,6 +560,7 @@ test('workspaces that could not be checked are named, and need the second press'
       }
     })
   })
+  await pickHome(panel)
   await panel.press(switchButton)
   assert.ok(callouts(panel).includes('没法确认有没有 Claude 正在工作'))
   assert.ok(panel.find({ text: '读不到这些工作区的 agent 列表：wt-two' }))

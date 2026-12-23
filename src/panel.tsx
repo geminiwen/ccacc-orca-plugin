@@ -84,11 +84,11 @@ function accounts(): Account[] {
   return 'ok' in state && state.ok ? state.accounts : []
 }
 
-/** Keeps the selection when it still exists, else picks the first account that is not active. */
+/** Keeps the selection when it still exists, else picks the active account. */
 function pickSelection(answer: ListAnswer, current: string | null): string | null {
   if (!answer.ok) return current
   if (current && answer.accounts.some((a) => a.name === current)) return current
-  return answer.accounts.find((a) => !a.active)?.name ?? answer.accounts[0]?.name ?? null
+  return answer.accounts.find((a) => a.active)?.name ?? answer.accounts[0]?.name ?? null
 }
 
 /**
@@ -155,13 +155,15 @@ function select(name: string): void {
 async function refresh(): Promise<void> {
   set(confirmedFor, null)
   void loadWorking()
+  // Resting on the active account means nothing else was picked: follow it if it changed elsewhere.
+  const onActive = accounts().some((a) => a.active && a.name === read(selected))
   set(list, { status: 'loading' })
   try {
     const answer = await plugin.request('ccacc.list')
     set(list, answer)
     set(busy, answer.busy)
     if (!answer.busy) set(step, null)
-    set(selected, pickSelection(answer, read(selected)))
+    set(selected, pickSelection(answer, onActive ? null : read(selected)))
   } catch (error) {
     set(list, { ok: false, error: `读取账号失败：${(error as Error).message}`, busy: read(busy) })
   }
@@ -216,6 +218,8 @@ async function confirmSwitch(): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
+  // Each time the panel opens it starts on the active account.
+  set(selected, null)
   // A confirmation is only good for the panel the person saw it in.
   set(confirmedFor, null)
   set(handoff, false)
