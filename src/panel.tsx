@@ -443,7 +443,7 @@ export default function Panel() {
   if (all.length === 0) {
     return (
       <Stack gap="md">
-        <EmptyState icon="agent" title="ccacc 里还没有保存的账号" description="先在终端里用 ccacc save 保存一个账号。" />
+        <EmptyState title="ccacc 里还没有保存的账号" description="先在终端里用 ccacc save 保存一个账号。" />
         <Button icon="refresh" variant="outline" onPress={refresh}>
           刷新
         </Button>
